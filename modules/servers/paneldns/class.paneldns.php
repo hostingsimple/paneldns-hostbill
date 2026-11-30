@@ -3,6 +3,10 @@
 /**
  * paneldns — HostBill server module for selling PanelDNS sub-client DNS hosting.
  *
+ * v2.5.2 — generic client errors on 0/5xx (ERR-LEAK-01); JS-string delete confirm;
+ *           exact ?name= auto-delete lookup; cache keys by server; first-page admin
+ *           zone list; welcome email sent without the link when SSO fails; a refused
+ *           zone name shows "This zone name is unavailable." (ZONE-OWN-03).
  * v2.5.1 — API parity with PanelDNS 3.152.0: zone import sends zone_file (51,200-char
  *           cap); every list pages by the API's meta; short service passwords replaced;
  *           effective nameservers; zone-delete warnings shown.
@@ -61,7 +65,7 @@ class paneldns extends HostingModule
     protected $description = 'PanelDNS — Sub-client DNS Hosting (Reseller)';
 
     /** Module version — bump in lockstep with the repo release tag. */
-    protected $version = '2.5.1';
+    protected $version = '2.5.2';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
@@ -183,17 +187,18 @@ class paneldns extends HostingModule
     /** @var PanelDnsApiHb|null */ private $api = null;
 
     /**
-     * CACHE-01: 60-second in-process summary cache keyed by sub-client ID.
+     * CACHE-01: 60-second in-process summary cache keyed by server identity + sub-client ID.
      * Prevents repeated subClientSummary() API calls when HostBill renders
      * the admin detail panel, client area, and usage graphs in the same request.
      *
-     * @var array<int, array{ts: int, resp: array}>
+     * @var array<string, array{ts: int, resp: array}>
      */
     private static array $summaryCache = [];
 
     /**
-     * CACHE-02: 5-minute in-process nameserver cache keyed by identity hash.
-     * Prevents repeated /api/v1/org/nameservers calls within one request.
+     * CACHE-02: 5-minute in-process cache of the org's nameservers, keyed by identity
+     * hash. Prevents repeated /api/v1/org/nameservers calls within one request. Product
+     * NS overrides are not cached (CACHE-KEY-01).
      *
      * @var array<string, array{ts: int, ns: string[]}>
      */
@@ -551,18 +556,17 @@ class paneldns extends HostingModule
                 . "Check the PanelDNS Sub-client ID on this service (#{$id}).");
             return false;
         }
-        if (
-            !$sso['ok']
-            || empty($sso['data']['login_url'])
-            || !str_starts_with((string) ($sso['data']['login_url'] ?? ''), 'https://')
-        ) {
-            $this->addError('PanelDNS: could not generate portal login link.');
-            return false;
+        // WELCOME-NOLINK-01: one mint (it used to mint here and again in sendWelcomeEmail()),
+        // and a failed mint still sends the email, without the link.
+        $withLink = $this->sendWelcomeEmail($id, $sso);
+        $email    = $this->client_data['email'] ?? '';
+        if ($withLink) {
+            $this->addInfo("PanelDNS: welcome email resent to {$email}.");
+        } else {
+            $this->addInfo("PanelDNS: welcome email resent to {$email} without a login link: PanelDNS could not "
+                . 'issue one (see the error log). It tells the customer to sign in from the client area or use '
+                . 'Forgot password on the portal.');
         }
-
-        $this->sendWelcomeEmail($id);
-        $email = $this->client_data['email'] ?? '';
-        $this->addInfo("PanelDNS: welcome email resent to {$email}.");
         return true;
     }
 
@@ -1047,14 +1051,20 @@ class paneldns extends HostingModule
             ? $this->h($lastSync)
             : '<span style="color:#9ca3af;">—</span>';
 
-        // ZONE-LIST-01: fetch up to 20 zone names for this sub-client.
+        // ZONE-LIST-01 / ADMIN-PAGE-01 (v2.5.2): the first page of zone names. /api/v1/zones
+        // pages at a fixed 50 and ignores per_page; the module sent per_page=20 and said
+        // "… and more" after 20 rows, so it said so for 20-50 zones it had all shown. The
+        // remainder now comes from meta.total.
         $zoneNames = '<span style="color:#9ca3af;">—</span>';
-        $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 20]);
-        if ($zonesResp['ok'] && !empty($zonesResp['data'])) {
-            $names     = array_map(fn ($z) => $this->h($z['name'] ?? ''), $zonesResp['data']);
+        $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
+        if ($zonesResp['ok'] && !empty($zonesResp['data']) && is_array($zonesResp['data'])) {
+            $rows      = array_values(array_filter($zonesResp['data'], 'is_array'));
+            $names     = array_map(fn ($z) => $this->h($z['name'] ?? ''), $rows);
             $zoneNames = implode('<br>', $names);
-            if (count($names) >= 20) {
-                $zoneNames .= '<br><em style="color:#9ca3af;font-size:11px;">… and more</em>';
+            $total     = (int) ($zonesResp['meta']['total'] ?? 0);
+            if ($total > count($names)) {
+                $zoneNames .= '<br><em style="color:#9ca3af;font-size:11px;">… and '
+                    . $this->h(number_format($total - count($names))) . ' more</em>';
             }
         }
 
@@ -1189,14 +1199,6 @@ class paneldns extends HostingModule
                 . 'Please contact support to restore access.</div>';
         }
 
-        // GDPR consent banner (CONSENT-R-02): show when sub-client has not accepted
-        // the current terms, mirrors paneldns_requires_consent in the WHMCS template.
-        if ((bool) ($sub['requires_consent'] ?? false) && !empty($sub['portal_sso_url'])) {
-            $out .= '<div class="alert alert-warning"><strong>Action required:</strong> '
-                . 'Please <a href="' . $this->h($sub['portal_sso_url']) . '" target="_blank" rel="noopener noreferrer">'
-                . 'review and accept</a> the updated Terms of Service for your PanelDNS portal.</div>';
-        }
-
         // Usage cards.
         $zonesUsed  = (int) ($usage['zones']   ?? 0);
         $zonesLimit = (int) ($limits['zones']  ?? 0);
@@ -1223,8 +1225,9 @@ class paneldns extends HostingModule
         }
 
         // Zone health widget: surface only troubled zones so client sees problems first.
+        // ADMIN-PAGE-01: the first page (a fixed 50); per_page=20 was ignored.
         try {
-            $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 20]);
+            $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
             if ($zonesResp['ok'] && !empty($zonesResp['data'])) {
                 $troubled = array_filter($zonesResp['data'], fn ($z) => ($z['status'] ?? 'active') !== 'active');
                 if (!empty($troubled)) {
@@ -1268,7 +1271,8 @@ class paneldns extends HostingModule
             . '</div></div>';
 
         if (!$resp['ok']) {
-            $out .= '<div class="alert alert-danger">Could not load zones: ' . $this->h($resp['error'] ?? 'API error') . '</div>';
+            // ERR-LEAK-01: generic on 0/5xx, the detail to the error log.
+            $out .= '<div class="alert alert-danger">Could not load zones: ' . $this->h($this->apiError($resp, 'API error')) . '</div>';
             return $out;
         }
 
@@ -1279,14 +1283,13 @@ class paneldns extends HostingModule
         }
 
         $out .= '<table class="table table-striped table-hover" style="font-size:13px;">'
-            . '<thead><tr><th>Zone Name</th><th>Status</th><th>Records</th><th>Actions</th></tr></thead>'
+            . '<thead><tr><th>Zone Name</th><th>Status</th><th>Actions</th></tr></thead>'
             . '<tbody>';
 
         foreach ($zones as $zone) {
             $zid      = (int) ($zone['id'] ?? 0);
             $name     = (string) ($zone['name'] ?? '');
             $zstatus  = (string) ($zone['status'] ?? 'active');
-            $recCount = (int) ($zone['record_count'] ?? 0);
             $zcolour  = $zstatus === 'active' ? '#0a7' : '#c80';
 
             $recordsUrl = $this->pageUrl('records') . '&zone=' . $zid;
@@ -1296,12 +1299,12 @@ class paneldns extends HostingModule
                 . '<td>' . $this->h($name) . '</td>'
                 . '<td><span style="color:' . $this->h($zcolour) . ';font-weight:600;text-transform:capitalize;">'
                 .     $this->h($zstatus) . '</span></td>'
-                . '<td>' . $this->h($recCount) . '</td>'
                 . '<td>'
                 .     '<a href="' . $this->h($recordsUrl) . '" class="btn btn-xs btn-primary">Manage</a> '
                 .     '<a href="' . $this->h($exportUrl)  . '" class="btn btn-xs btn-default">Export</a> '
                 .     '<form method="POST" action="" style="display:inline;" '
-                .         'onsubmit="return confirm(\'Delete zone ' . addslashes($this->h($name)) . '? This cannot be undone.\')">'
+                // JS-ESC-01: a JS string literal (jsString()), then HTML-escaped for the attribute.
+                .         'onsubmit="return confirm(' . $this->h(self::jsString('Delete zone ' . $name . '? This cannot be undone.')) . ')">'
                 .         '<input type="hidden" name="pdns_action" value="do-zone-delete">'
                 .         '<input type="hidden" name="zone_id" value="' . $this->h($zid) . '">'
                 .         '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
@@ -1353,7 +1356,8 @@ class paneldns extends HostingModule
         }
 
         if (!$records['ok']) {
-            $out .= '<div class="alert alert-danger">Could not load records: ' . $this->h($records['error'] ?? 'API error') . '</div>';
+            // ERR-LEAK-01: generic on 0/5xx, the detail to the error log.
+            $out .= '<div class="alert alert-danger">Could not load records: ' . $this->h($this->apiError($records, 'API error')) . '</div>';
         } elseif (empty($recs)) {
             $out .= '<div class="alert alert-info">No records yet. Add one below.</div>';
         } else {
@@ -1533,13 +1537,55 @@ class paneldns extends HostingModule
         ]);
 
         if (!$resp['ok']) {
-            $this->flash('error', 'Failed to create zone: ' . $this->apiError($resp));
+            $this->flash('error', $this->zoneCreateError($resp, $name));
             return $this->renderZoneCreate();
         }
 
         $this->rotateCsrf();
         $this->flash('success', 'Zone ' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . ' created.');
         return $this->renderZonesList();
+    }
+
+    /** ZONE-OWN-03: what a client sees when PanelDNS refuses a zone name as taken. */
+    const MSG_UNAVAILABLE = 'This zone name is unavailable.';
+
+    /**
+     * ZONE-OWN-03 (v2.5.2, as paneldns-reseller-whmcs 1.9.5): the client-facing line for a
+     * failed create. A 409 ("Zone already exists.", which can be another customer's zone in
+     * the same org) or a 422 about the name being taken shows only MSG_UNAVAILABLE, so the
+     * client learns nothing about who holds the name; the PanelDNS detail goes to the
+     * error log. Everything else (zone limit, plan restrictions, 5xx via ERR-LEAK-01) is
+     * shown as before.
+     */
+    private function zoneCreateError(array $resp, string $name): string
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        if ($status === 409 || ($status === 422 && self::isNameConflict($resp))) {
+            error_log('[paneldns-hostbill] zone create refused for service #' . $this->serviceId()
+                . ' (' . $name . '): PanelDNS HTTP ' . $status . ': ' . substr((string) ($resp['error'] ?? '(no message)'), 0, 256));
+            return self::MSG_UNAVAILABLE;
+        }
+        return 'Failed to create zone: ' . $this->apiError($resp);
+    }
+
+    /**
+     * A 422 that refuses the name because it is taken or overlaps another zone: a
+     * validation error on `name`, or wording such as "already exists" or "unavailable".
+     * Same test as paneldns-reseller-whmcs's EmbeddedDnsManager::isNameConflict(). The
+     * name's format is checked before the request, so a `name` validation error here is a
+     * conflict, not a typo.
+     *
+     * @internal public for the stub test.
+     */
+    public static function isNameConflict(array $resp): bool
+    {
+        if (is_array($resp['errors'] ?? null) && array_key_exists('name', $resp['errors'])) {
+            return true;
+        }
+        return (bool) preg_match(
+            '/already\s+exist|unavailable|not\s+available|overlap|conflict|in\s+use|already\s+been\s+taken|duplicate/i',
+            (string) ($resp['error'] ?? '')
+        );
     }
 
     /**
@@ -1917,8 +1963,15 @@ class paneldns extends HostingModule
     /**
      * DOMAIN-02 helper: find and delete the zone for this sub-client.
      *
-     * Calls GET /api/v1/zones?search={domain}&sub_client_id={id}&per_page=5
-     * to locate the zone, then DELETE /api/v1/zones/{id}. Non-fatal.
+     * Calls GET /api/v1/zones?name={domain}&sub_client_id={id} to locate the zone, then
+     * DELETE /api/v1/zones/{id}. Non-fatal.
+     *
+     * ZONE-LOOKUP-01 (v2.5.2): `name` is PanelDNS's exact, case-insensitive match
+     * (ZoneController::index lower-cases it). The module sent `search`, a substring match,
+     * with `per_page=5`, which /zones ignores (fixed 50 per page): with more than 50 zones
+     * containing the domain (example.com inside sub.example.com, myexample.com, …) the
+     * exact zone could be off the first page and the delete was silently skipped. A failed
+     * lookup is now logged and reported, not treated as "already gone".
      */
     private function doAutoDeleteZone(string $domain): bool
     {
@@ -1930,20 +1983,25 @@ class paneldns extends HostingModule
 
         try {
             $search = $this->api->get('/api/v1/zones', [
-                'search'        => $domain,
+                'name'          => strtolower($domain),
                 'sub_client_id' => $subClientId,
-                'per_page'      => 5,
             ]);
 
-            if (!$search['ok'] || empty($search['data'])) {
-                // Zone not found — treat as success (already gone).
-                return true;
+            if (!$search['ok']) {
+                error_log('[paneldns-hostbill] doAutoDeleteZone: zone lookup failed for "' . $domain . '": '
+                    . ($search['error'] ?? 'unknown'));
+                return false;
+            }
+            if (empty($search['data']) || !is_array($search['data'])) {
+                return true; // no such zone: already gone
             }
 
-            // Find the exact match by name.
+            // Belt and braces: the exact name, and this sub-client's zone.
             $zoneId = 0;
             foreach ($search['data'] as $z) {
-                if (strtolower((string) ($z['name'] ?? '')) === strtolower($domain)) {
+                if (is_array($z)
+                    && strtolower((string) ($z['name'] ?? '')) === strtolower($domain)
+                    && (int) ($z['sub_client_id'] ?? 0) === $subClientId) {
                     $zoneId = (int) ($z['id'] ?? 0);
                     break;
                 }
@@ -2366,15 +2424,24 @@ class paneldns extends HostingModule
      */
     private function resolveNameservers(): array
     {
-        $overrides = array_values(array_filter([
+        $overrides = $this->productNameserverOverrides();
+        return !empty($overrides) ? $overrides : $this->orgNameservers();
+    }
+
+    /** The product's NS overrides (option4-7), blanks dropped. @return string[] */
+    private function productNameserverOverrides(): array
+    {
+        return array_values(array_filter([
             trim((string) ($this->options['option4']['value'] ?? '')),
             trim((string) ($this->options['option5']['value'] ?? '')),
             trim((string) ($this->options['option6']['value'] ?? '')),
             trim((string) ($this->options['option7']['value'] ?? '')),
         ], fn ($v) => $v !== ''));
+    }
 
-        if (!empty($overrides)) return $overrides;
-
+    /** GET /api/v1/org/nameservers, reduced to the list to show. @return string[] */
+    private function orgNameservers(): array
+    {
         if (!$this->api) return [];
         // NS-EFFECTIVE-01: `nameservers` is the configured white-label set, verified or
         // not; `effective` is what the org's new zones get.
@@ -2386,36 +2453,51 @@ class paneldns extends HostingModule
      * CACHE-01: fetch sub-client summary, returning the cached result if younger
      * than 60 seconds. Falls through to a live call on miss.
      * resyncStatus() bypasses this and always calls the API directly.
+     *
+     * CACHE-KEY-01 (v2.5.2): keyed by server + sub-client. Sub-client ids repeat across
+     * PanelDNS servers (and orgs), and the cache is static, so a key of the id alone
+     * handed one server's summary to a service on another within the same PHP process.
      */
     private function cachedSubClientSummary(int $id): array
     {
         $now = time();
+        $key = $this->api->identityHash() . ':' . $id;
         if (
-            isset(self::$summaryCache[$id])
-            && ($now - self::$summaryCache[$id]['ts']) < 60
+            isset(self::$summaryCache[$key])
+            && ($now - self::$summaryCache[$key]['ts']) < 60
         ) {
-            return self::$summaryCache[$id]['resp'];
+            return self::$summaryCache[$key]['resp'];
         }
         $resp = $this->api->subClientSummary($id);
         if ($resp['ok']) {
-            self::$summaryCache[$id] = ['ts' => $now, 'resp' => $resp];
+            self::$summaryCache[$key] = ['ts' => $now, 'resp' => $resp];
         }
         return $resp;
     }
 
     /**
-     * CACHE-02: fetch nameservers with a 5-minute in-process cache.
+     * CACHE-02: nameservers with a 5-minute in-process cache.
+     *
+     * CACHE-KEY-01 (v2.5.2): only the org's list (GET /org/nameservers) is cached, by the
+     * server's identityHash(). The product's NS overrides (option4-7) are read fresh and
+     * win. Up to 2.5.1 the whole resolved list, overrides included, was cached by server
+     * alone, so two products on one server with different overrides showed whichever
+     * rendered first.
+     *
      * @return string[]
      */
     private function cachedNameservers(): array
     {
+        $overrides = $this->productNameserverOverrides();
+        if (!empty($overrides)) return $overrides;
+
         if (!$this->api) return [];
         $key = $this->api->identityHash();
         $now = time();
         if (isset(self::$nsCache[$key]) && ($now - self::$nsCache[$key]['ts']) < 300) {
             return self::$nsCache[$key]['ns'];
         }
-        $ns = $this->resolveNameservers();
+        $ns = $this->orgNameservers();
         self::$nsCache[$key] = ['ts' => $now, 'ns' => $ns];
         return $ns;
     }
@@ -2609,10 +2691,42 @@ class paneldns extends HostingModule
             . '</div>';
     }
 
+    /**
+     * ERR-LEAK-01: what a client sees when PanelDNS, or the DNS server behind it, failed
+     * (no answer, or HTTP 5xx). The detail goes to the error log. Same text as
+     * paneldns-reseller-whmcs's EmbeddedDnsManager::MSG_SERVER_ERROR.
+     */
+    const MSG_SERVER_ERROR = 'The DNS server could not complete this request. Please try again later.';
+
     /** FIX-M17: cap API error strings before use in flash messages. */
     private function apiError(array $resp, string $fallback = 'Unknown error.'): string
     {
-        return substr((string) ($resp['error'] ?? $fallback), 0, 256);
+        return self::clientError($resp, $fallback, 'service#' . $this->serviceId());
+    }
+
+    /**
+     * ERR-LEAK-01 (v2.5.2, as paneldns-reseller-whmcs 1.9.6): the text a CLIENT may see for
+     * a failed PanelDNS call.
+     *
+     * No answer (status 0: a cURL error naming the host, or the SSRF guard) or HTTP 5xx:
+     * MSG_SERVER_ERROR, with the detail written to the error log. PanelDNS passes
+     * DNS-provider exception text through on those (zone export and import answer 502 with
+     * the provider's message), which can name internal hosts, paths and provider
+     * responses; up to 2.5.1 it reached the client verbatim. A 4xx (validation, quota, a
+     * rate limit, not found) is PanelDNS's own wording and is shown, capped at 256.
+     *
+     * @internal public for the stub test.
+     */
+    public static function clientError(array $resp, string $fallback, string $context = 'client'): string
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        $detail = (string) ($resp['error'] ?? '');
+        if ($status === 0 || $status >= 500) {
+            error_log('[paneldns-hostbill] client-area PanelDNS error (' . $context . ', HTTP ' . $status . '): '
+                . substr($detail, 0, 1000));
+            return self::MSG_SERVER_ERROR;
+        }
+        return substr($detail !== '' ? $detail : $fallback, 0, 256);
     }
 
     // ── Welcome email ─────────────────────────────────────────────────────────
@@ -2624,27 +2738,32 @@ class paneldns extends HostingModule
      *
      * Matches PanelDnsResellerService::sendWelcomeEmail() in the WHMCS module
      * using the same context fields (portal_url, org_slug, nameservers, soa_email).
+     *
+     * WELCOME-NOLINK-01 (v2.5.2): when the SSO link cannot be minted, the email is still
+     * sent, without the link: it gives the portal URL and says to sign in from the client
+     * area or use Forgot password, and the SSO failure goes to the error log. Up to 2.5.1
+     * a failed mint (a PanelDNS hiccup, a sub-client not yet active) meant no welcome email
+     * at all, silently, and the customer was never told their nameservers.
+     *
+     * @param array|null $sso an sso-token response the caller already minted (resendWelcome),
+     *                        or null to mint one here
+     * @return bool true when the email carries a login link
      */
-    private function sendWelcomeEmail(int $subClientId): void
+    private function sendWelcomeEmail(int $subClientId, ?array $sso = null): bool
     {
-        $sso = $this->api->mintSubClientSsoToken($subClientId);
-
-        if (self::isSsoRefusedPlatformAdmin($sso)) {
-            error_log('[paneldns-hostbill] welcome email not sent for sub-client #' . $subClientId
-                . ': PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin).');
-            return;
-        }
+        $sso ??= $this->api->mintSubClientSsoToken($subClientId);
 
         // SEC: validate returned URL scheme — prevents javascript:/data: injection.
-        if (
-            !$sso['ok']
-            || empty($sso['data']['login_url'])
-            || !str_starts_with((string) ($sso['data']['login_url'] ?? ''), 'https://')
-        ) {
-            return; // logged by PanelDnsApiHb; welcome email is best-effort
+        $loginUrl = (string) ($sso['data']['login_url'] ?? '');
+        if (!($sso['ok'] ?? false) || !str_starts_with($loginUrl, 'https://')) {
+            $loginUrl = '';
+            $why = self::isSsoRefusedPlatformAdmin($sso)
+                ? 'PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin)'
+                : 'HTTP ' . (int) ($sso['status'] ?? 0) . ': '
+                    . substr((string) ($sso['error'] ?? 'no https login_url in the reply'), 0, 200);
+            error_log('[paneldns-hostbill] welcome email for sub-client #' . $subClientId
+                . ' sent without a login link: the SSO link could not be minted (' . $why . ').');
         }
-
-        $loginUrl = (string) $sso['data']['login_url'];
 
         // Pull portal URL + org slug from /api/v1/summary.
         $portalUrl = '';
@@ -2661,9 +2780,15 @@ class paneldns extends HostingModule
         $email    = $this->client_data['email'] ?? '';
 
         $subject = 'Your PanelDNS DNS Hosting Account is Ready';
+        $signIn  = $loginUrl !== ''
+            ? "Log in now (link valid for 60 seconds):\n{$loginUrl}\n\n"
+            // WELCOME-NOLINK-01: no link could be minted; say how to get in instead.
+            : 'To sign in, use the PanelDNS button in your client area'
+                . ($portalUrl ? ', or open your portal URL below' : '')
+                . ". If you do not know your PanelDNS password, use Forgot password on the portal to set one.\n\n";
         $body    = "Hello,\n\n"
             . "Your PanelDNS DNS hosting account has been set up.\n\n"
-            . "Log in now (link valid for 60 seconds):\n{$loginUrl}\n\n"
+            . $signIn
             . ($portalUrl ? "Portal URL:\n{$portalUrl}\n\n" : '')
             . ($orgSlug   ? "Organisation slug: {$orgSlug}\n\n" : '')
             . (!empty($ns) ? "Your nameservers:\n" . implode("\n", $ns) . "\n\n" : '')
@@ -2687,6 +2812,8 @@ class paneldns extends HostingModule
             // Last-resort fallback — plain PHP mail().
             @mail($email, $subject, $body);
         }
+
+        return $loginUrl !== '';
     }
 
     // ── HTML helpers ──────────────────────────────────────────────────────────
@@ -2695,6 +2822,25 @@ class paneldns extends HostingModule
     private function h(mixed $v): string
     {
         return htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+    }
+
+    /**
+     * JS-ESC-01 (v2.5.2): a value as a JavaScript string literal, quotes included.
+     *
+     * The JSON_HEX_* flags turn < > ' " & into \u escapes, so the literal can close neither
+     * a string, an attribute nor a <script>. Inside an HTML attribute, pass the result
+     * through h() as well: the browser decodes the attribute before JavaScript sees it.
+     * The zone-delete confirm used addslashes(h($name)): HTML escaping inside a JS string
+     * (the browser decodes &#039; back to a bare ' before the JS runs), safe only while the
+     * zone-name regex keeps quotes out of zone names.
+     *
+     * @internal public for the stub test.
+     */
+    public static function jsString(string $v): string
+    {
+        $json = json_encode($v, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP
+            | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        return $json === false ? '""' : $json;
     }
 
     // ── SSRF guard ────────────────────────────────────────────────────────────

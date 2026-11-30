@@ -1,5 +1,68 @@
 # Changelog
 
+## v2.5.2 — 2026-11-30
+
+Smaller fixes found while fixing 2.5.1, each checked against the PanelDNS 3.153.0 Reseller
+API source.
+
+### Fixed
+
+- **The client saw PanelDNS's raw error text (ERR-LEAK-01).** The zones and records pages and
+  every mutation flash showed the API's error verbatim. On a 5xx that can be DNS-provider
+  exception text (internal hosts, paths, provider responses), and on status 0 the cURL error
+  names the host. As paneldns-reseller-whmcs 1.9.6: `clientError()` shows "The DNS server
+  could not complete this request. Please try again later." for status 0 and 5xx and writes
+  the detail to the server error log. A 4xx (validation, quota, not found, a rate limit) is
+  still shown, capped at 256 characters, and the module's own messages are unchanged.
+- **The consent banner and the zone list's Records column read fields the API never returns.**
+  `requires_consent` and `portal_sso_url` are not in `SubClientApiResource`, and
+  `record_count` is not in `ZoneApiResource` (the column always said 0). Both are removed.
+- **The zone-delete confirm used `addslashes(h($name))` inside a JavaScript string
+  (JS-ESC-01).** That is HTML escaping in a JS context: the browser decodes `&#039;` back to
+  `'` before the script runs, so only the zone-name regex kept it safe. The literal is now
+  built by `jsString()` (`json_encode` with `JSON_HEX_TAG|APOS|QUOT|AMP`) and HTML-escaped for
+  the attribute.
+- **Auto-delete looked the zone up with `search=` and an ignored `per_page=5`
+  (ZONE-LOOKUP-01).** `search` is a substring match and `/zones` pages at a fixed 50, so with
+  more than 50 zones containing the domain the exact zone could be missed and the delete
+  skipped. It now uses `?name=` (exact, lower-cased) with `sub_client_id`, still checks the
+  name and sub-client of the result, and logs a failed lookup instead of treating it as
+  "already gone".
+- **Cache keys (CACHE-KEY-01).** The static summary cache was keyed by sub-client id only,
+  and ids repeat across PanelDNS servers; it is now keyed by the server's `identityHash()` and
+  the id. The nameserver cache stored the resolved list, product overrides (option4–7)
+  included, under the server alone, so two products on one server with different overrides
+  showed whichever rendered first. Overrides are read fresh; only the org's list is cached.
+- **The admin service details sent `per_page=20` (ADMIN-PAGE-01).** `/zones` ignores it (fixed
+  50), and "… and more" appeared whenever 20 or more came back. It now shows the first page
+  and "… and N more" from `meta.total`. The client overview's zone-health widget dropped the
+  same ignored parameter.
+- **A refused zone name showed PanelDNS's wording (ZONE-OWN-03).** A 409 ("Zone already
+  exists.", which can be another customer's zone in the same org) or a 422 about the name
+  being taken or overlapping now shows only "This zone name is unavailable.", as
+  paneldns-reseller-whmcs does since 1.9.5; the detail goes to the error log. Other
+  refusals (zone limit, plan restrictions) are shown as before, and 5xx goes through
+  ERR-LEAK-01.
+- **No welcome email at all when the SSO link could not be minted (WELCOME-NOLINK-01).** The
+  email is now sent without the link: it gives the portal URL and says to sign in from the
+  client area or use Forgot password, and the mint failure goes to the error log. **Resend
+  Welcome Email** mints once (it minted twice), tells the admin when the resend had no link,
+  and still refuses for a platform-administrator account.
+
+### Tested
+
+The standalone stub script from 2.5.1, extended (not committed): **80 passed** (the 30 from
+2.5.1, kept passing, plus 50 new). It covers `clientError()` on 0/5xx/4xx with the error-log
+check, the zones, records and import pages hiding 5xx detail, the delete confirm parsed back
+out of the rendered HTML with a zone name holding `'`, `"`, `</script>` and `&`, the overview
+and admin panel requests, the auto-delete lookup (exact name, error, empty, another
+sub-client's zone), both caches across two servers and two products, the welcome email
+and resend with and without a link, and zone create's 409, name-conflict 422, zone-limit
+422 and 502 replies. `php -l` on every changed file. Not run on a live
+HostBill install.
+
+---
+
 ## v2.5.1 — 2026-11-30
 
 API parity with PanelDNS 3.152.0. Each fix was checked against the PanelDNS Reseller API

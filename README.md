@@ -82,14 +82,14 @@ Copy the `includes/` folder into your HostBill installation root so that
 |---|---|---|
 | **Zone Limit** | option1 | Maximum number of DNS zones the sub-client can create. `0` = unlimited (inherits reseller plan). Default: `5`. |
 | **Max Records Per Zone** | option2 | Maximum records per zone. `0` = unlimited. Default: `100`. |
-| **Send Welcome Email** | option3 | Check to email a one-time SSO login link to the customer immediately after provisioning. |
+| **Send Welcome Email** | option3 | Check to email a one-time SSO login link to the customer immediately after provisioning. If PanelDNS cannot issue the link, the email is still sent without it (portal URL, sign in from the client area or use Forgot password) and the reason goes to the server error log. |
 | **NS1 Hostname** | option4 | Vanity nameserver 1 (e.g. `ns1.myhosting.com`). Optional — leave blank to use PanelDNS defaults. |
 | **NS2 Hostname** | option5 | Vanity nameserver 2. |
 | **NS3 Hostname** | option6 | Vanity nameserver 3 (optional). |
 | **NS4 Hostname** | option7 | Vanity nameserver 4 (optional). |
 | **SOA Email** | option8 | SOA contact email for new zones. Optional — defaults to a sensible value if blank. |
 | **Auto-Create Zone on Domain Order** | option9 | Check to automatically create a zone matching the service domain when the order is placed. |
-| **Auto-Delete Zone on Domain Expiry** | option10 | When HostBill terminates the service's **domain** (`terminateDomain()`), delete the one zone with that domain's name from this sub-client. It does not affect service termination: since PanelDNS 3.106.1, deleting the sub-client (Terminate) deletes all of its zones server-side whatever this option says, except Panel Sync zones, which go back to the org. |
+| **Auto-Delete Zone on Domain Expiry** | option10 | When HostBill terminates the service's **domain** (`terminateDomain()`), delete the one zone with that domain's name from this sub-client (looked up with `GET /api/v1/zones?name=…`, an exact match). It does not affect service termination: since PanelDNS 3.106.1, deleting the sub-client (Terminate) deletes all of its zones server-side whatever this option says, except Panel Sync zones, which go back to the org. |
 | **Termination Grace Period (Days)** | option11 | Days to wait before permanently deleting the sub-client after a Terminate event. `0` = delete immediately (default). During the grace period the sub-client is suspended. Maximum: 365 days. |
 
 4. Save the product.
@@ -180,7 +180,9 @@ Clients can also navigate to their portal directly from the embedded DNS manager
 **Open Full Portal** button (JavaScript `window.location.href` redirect).
 
 Admin staff can trigger a resend of the welcome email (which includes a fresh SSO link)
-via the **Resend Welcome Email** button on the service page.
+via the **Resend Welcome Email** button on the service page. If no link can be minted, the
+email goes out without one and the admin is told; a platform-administrator refusal is
+reported to the admin and nothing is sent.
 
 ## Admin Detail Panel
 
@@ -196,7 +198,7 @@ When viewing a service in the HostBill admin area, the module renders a usage ta
 | Zones used / limit | `usage.zones` / `limits.zones` + colour-coded progress bar |
 | Records used / limit | `usage.records` / `limits.records` + colour-coded progress bar |
 | Last sync | `usage.last_synced_at` |
-| Zones | Zone names from the first page of `GET /api/v1/zones` (up to 50; the API ignores `per_page`) |
+| Zones | Zone names from the first page of `GET /api/v1/zones` (up to 50; the API ignores `per_page`), then "… and N more" from `meta.total` |
 
 **Progress bars** are colour-coded: blue (< 75%), amber (75–90%), red (≥ 90%).
 
@@ -229,17 +231,15 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 - **Nameservers widget** — "Point your domains here" card: the product's NS overrides, else
   the org's `effective` nameservers (verified white-label, else server group, else platform
   defaults).
-- **Zone health widget** — surfaces any zones not in `active` state so problems are visible
-  immediately. Non-fatal if the API is unavailable.
+- **Zone health widget** — surfaces any zones not in `active` state among the first 50 so
+  problems are visible immediately. Non-fatal if the API is unavailable.
 - **Suspension notice** — red alert when the sub-client account is suspended.
-- **GDPR consent banner** — yellow warning with a portal SSO link when `sub_client.requires_consent`
-  is `true` (prompts the client to re-accept updated terms).
 - **Manage DNS Zones** button → zones list.
 - **Open Full Portal** button → SSO redirect to the full PanelDNS portal.
 
 ### Zones List
 
-- Table of all zones (name, status, record count), every page of `GET /api/v1/zones`
+- Table of all zones (name, status), every page of `GET /api/v1/zones`
   (50 per page, up to 5,000 zones).
 - Per-zone **Manage** (records page), **Export** (BIND download), **Delete** (with JS confirm).
   When PanelDNS deletes the zone but its DNS server refused, the `warning` it returns is
@@ -261,6 +261,8 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 - Zone name input with client-side and server-side validation:
   - ≤253 characters, no consecutive dots, `^[a-zA-Z0-9]([a-zA-Z0-9_\-]|\.[a-zA-Z0-9])*$` format.
 - **Quota pre-flight** (QUOTA-01): checks zones_used < zones_limit before calling the API.
+- A name PanelDNS refuses as taken (409, or a 422 about the name) shows only "This zone name is
+  unavailable." (ZONE-OWN-03); the detail goes to the server error log.
 
 ### Zone Import
 
