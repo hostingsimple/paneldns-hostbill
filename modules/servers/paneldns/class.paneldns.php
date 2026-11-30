@@ -59,6 +59,10 @@ class paneldns extends HostingModule
     /** Module version — bump in lockstep with the repo release tag. */
     protected $version = '2.5.0';
 
+    /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
+    const IMPORT_MAX_CHARS = 51200;
+
+
     /**
      * Server fields shown in Settings → Apps when configuring the server.
      * 'hostname' = PanelDNS base URL (e.g. https://my.paneldns.io).
@@ -1456,10 +1460,11 @@ class paneldns extends HostingModule
         $out .=     '</select></div>'
             . '<div class="form-group">'
             .     '<label>BIND Zone Data</label>'
-            .     '<textarea name="bind" class="form-control" rows="12" '
+            .     '<textarea name="bind" class="form-control" rows="12" maxlength="' . self::IMPORT_MAX_CHARS . '" '
             .         'placeholder="; paste BIND-format zone text here" required '
             .         'style="font-family:monospace;font-size:12px;"></textarea>'
-            .     '<small class="text-muted">Maximum 512 KB. Import adds new records; does not remove existing ones.</small>'
+            .     '<small class="text-muted">Maximum 51,200 characters. Depending on the zone\'s DNS server, '
+            .         'records that are not in the file may be replaced, so include every record you want to keep.</small>'
             . '</div>'
             . '<button type="submit" class="btn btn-primary">Import</button>'
             . '</form></div>';
@@ -1563,18 +1568,24 @@ class paneldns extends HostingModule
         // SEC-H9: ownership check BEFORE size cap — prevents large payload allocation for non-owned zones.
         if (!$this->fetchOwnZone($zoneId)) { $this->flash('error', 'Zone not found.'); return $this->renderZoneImport(); }
         if (trim($bindText) === '') { $this->flash('error', 'Paste BIND-format zone text.'); return $this->renderZoneImport(); }
-        // SEC-M03: cap import payload to prevent memory-exhaustion DoS.
-        if (strlen($bindText) > 512 * 1024) { $this->flash('error', 'Import data too large (max 512 KB).'); return $this->renderZoneImport(); }
+        // SEC-M03 / IMPORT-API-01: PanelDNS accepts at most IMPORT_MAX_CHARS characters
+        // (`zone_file` max:51200, counted in characters), so refuse a longer file here.
+        if (mb_strlen($bindText, 'UTF-8') > self::IMPORT_MAX_CHARS) {
+            $this->flash('error', 'Zone file too large (max 51,200 characters).');
+            return $this->renderZoneImport();
+        }
 
-        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['bind' => $bindText]);
+        // IMPORT-API-01: the field is `zone_file`. The module sent `bind`, which PanelDNS
+        // does not read, so every import failed validation (422).
+        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['zone_file' => $bindText]);
         if (!$resp['ok']) {
             $this->flash('error', 'Import failed: ' . $this->apiError($resp));
             return $this->renderZoneImport();
         }
 
-        $count = $resp['data']['imported'] ?? '?';
+        // IMPORT-API-01: the reply is `data: null`; there is no imported-record count.
         $this->rotateCsrf();
-        $this->flash('success', "Imported {$count} records into the zone.");
+        $this->flash('success', 'Zone file imported.');
         // Redirect to the records page for the just-imported zone, matching WHMCS behaviour
         // (EmbeddedDnsManager::doZoneImport() calls redirectTo('records', "&zone={$zoneId}")).
         $_GET['zone'] = $zoneId;
