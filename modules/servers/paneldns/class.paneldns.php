@@ -183,17 +183,18 @@ class paneldns extends HostingModule
     /** @var PanelDnsApiHb|null */ private $api = null;
 
     /**
-     * CACHE-01: 60-second in-process summary cache keyed by sub-client ID.
+     * CACHE-01: 60-second in-process summary cache keyed by server identity + sub-client ID.
      * Prevents repeated subClientSummary() API calls when HostBill renders
      * the admin detail panel, client area, and usage graphs in the same request.
      *
-     * @var array<int, array{ts: int, resp: array}>
+     * @var array<string, array{ts: int, resp: array}>
      */
     private static array $summaryCache = [];
 
     /**
-     * CACHE-02: 5-minute in-process nameserver cache keyed by identity hash.
-     * Prevents repeated /api/v1/org/nameservers calls within one request.
+     * CACHE-02: 5-minute in-process cache of the org's nameservers, keyed by identity
+     * hash. Prevents repeated /api/v1/org/nameservers calls within one request. Product
+     * NS overrides are not cached (CACHE-KEY-01).
      *
      * @var array<string, array{ts: int, ns: string[]}>
      */
@@ -2371,15 +2372,24 @@ class paneldns extends HostingModule
      */
     private function resolveNameservers(): array
     {
-        $overrides = array_values(array_filter([
+        $overrides = $this->productNameserverOverrides();
+        return !empty($overrides) ? $overrides : $this->orgNameservers();
+    }
+
+    /** The product's NS overrides (option4-7), blanks dropped. @return string[] */
+    private function productNameserverOverrides(): array
+    {
+        return array_values(array_filter([
             trim((string) ($this->options['option4']['value'] ?? '')),
             trim((string) ($this->options['option5']['value'] ?? '')),
             trim((string) ($this->options['option6']['value'] ?? '')),
             trim((string) ($this->options['option7']['value'] ?? '')),
         ], fn ($v) => $v !== ''));
+    }
 
-        if (!empty($overrides)) return $overrides;
-
+    /** GET /api/v1/org/nameservers, reduced to the list to show. @return string[] */
+    private function orgNameservers(): array
+    {
         if (!$this->api) return [];
         // NS-EFFECTIVE-01: `nameservers` is the configured white-label set, verified or
         // not; `effective` is what the org's new zones get.
@@ -2391,36 +2401,51 @@ class paneldns extends HostingModule
      * CACHE-01: fetch sub-client summary, returning the cached result if younger
      * than 60 seconds. Falls through to a live call on miss.
      * resyncStatus() bypasses this and always calls the API directly.
+     *
+     * CACHE-KEY-01 (v2.5.2): keyed by server + sub-client. Sub-client ids repeat across
+     * PanelDNS servers (and orgs), and the cache is static, so a key of the id alone
+     * handed one server's summary to a service on another within the same PHP process.
      */
     private function cachedSubClientSummary(int $id): array
     {
         $now = time();
+        $key = $this->api->identityHash() . ':' . $id;
         if (
-            isset(self::$summaryCache[$id])
-            && ($now - self::$summaryCache[$id]['ts']) < 60
+            isset(self::$summaryCache[$key])
+            && ($now - self::$summaryCache[$key]['ts']) < 60
         ) {
-            return self::$summaryCache[$id]['resp'];
+            return self::$summaryCache[$key]['resp'];
         }
         $resp = $this->api->subClientSummary($id);
         if ($resp['ok']) {
-            self::$summaryCache[$id] = ['ts' => $now, 'resp' => $resp];
+            self::$summaryCache[$key] = ['ts' => $now, 'resp' => $resp];
         }
         return $resp;
     }
 
     /**
-     * CACHE-02: fetch nameservers with a 5-minute in-process cache.
+     * CACHE-02: nameservers with a 5-minute in-process cache.
+     *
+     * CACHE-KEY-01 (v2.5.2): only the org's list (GET /org/nameservers) is cached, by the
+     * server's identityHash(). The product's NS overrides (option4-7) are read fresh and
+     * win. Up to 2.5.1 the whole resolved list, overrides included, was cached by server
+     * alone, so two products on one server with different overrides showed whichever
+     * rendered first.
+     *
      * @return string[]
      */
     private function cachedNameservers(): array
     {
+        $overrides = $this->productNameserverOverrides();
+        if (!empty($overrides)) return $overrides;
+
         if (!$this->api) return [];
         $key = $this->api->identityHash();
         $now = time();
         if (isset(self::$nsCache[$key]) && ($now - self::$nsCache[$key]['ts']) < 300) {
             return self::$nsCache[$key]['ns'];
         }
-        $ns = $this->resolveNameservers();
+        $ns = $this->orgNameservers();
         self::$nsCache[$key] = ['ts' => $now, 'ns' => $ns];
         return $ns;
     }
