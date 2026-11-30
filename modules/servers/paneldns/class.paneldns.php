@@ -1233,8 +1233,9 @@ class paneldns extends HostingModule
     private function renderZonesList(): string
     {
         $id    = $this->subClientId();
-        $resp  = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 100]);
-        $zones = $resp['ok'] ? ($resp['data'] ?? []) : [];
+        // PAGE-01: zones page at a fixed 50 (per_page is ignored); read every page.
+        $resp  = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $id]);
+        $zones = $resp['ok'] ? $resp['data'] : [];
         $csrf  = $this->csrfToken();
         $out   = $this->flashHtml();
 
@@ -1308,8 +1309,9 @@ class paneldns extends HostingModule
             return $this->renderZonesList();
         }
 
-        $records = $this->api->get("/api/v1/zones/{$zoneId}/records", ['per_page' => 200]);
-        $recs    = $records['ok'] ? ($records['data'] ?? []) : [];
+        // PAGE-01: records honour per_page (1-500); read every page, not the first 200.
+        $records = $this->api->getAllPages("/api/v1/zones/{$zoneId}/records", ['per_page' => 500]);
+        $recs    = $records['ok'] ? $records['data'] : [];
         $dnssec  = $this->fetchDnssecStatus($zoneId);
         $ns      = $this->cachedNameservers();
         $csrf    = $this->csrfToken();
@@ -1437,8 +1439,9 @@ class paneldns extends HostingModule
     {
         $csrf     = $this->csrfToken();
         $id       = $this->subClientId();
-        $zonesRsp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 100]);
-        $zones    = $zonesRsp['ok'] ? ($zonesRsp['data'] ?? []) : [];
+        // PAGE-01: every page, so a zone after the 50th can be picked.
+        $zonesRsp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $id]);
+        $zones    = $zonesRsp['ok'] ? $zonesRsp['data'] : [];
         $out      = $this->flashHtml();
 
         $out .= '<div style="max-width:640px;">'
@@ -2043,9 +2046,12 @@ class paneldns extends HostingModule
      * LIST-ACCOUNTS-01: fetch all sub-clients from PanelDNS for import/discovery.
      * HostBill calls this for account listing / import from a live server.
      *
-     * Paginates GET /api/v1/sub-clients?page=N&per_page=100 up to 50 pages
-     * (5,000 sub-clients maximum per call). Returns an array in HostBill's
-     * expected format: each row has username, domain, plan, status.
+     * PAGE-01: pages GET /api/v1/sub-clients by the API's own `meta` (page, per_page,
+     * total) through PanelDnsApiHb::getAllPages(), up to 100 pages (5,000 sub-clients).
+     * It used to send per_page=100 and stop on a page shorter than 100 rows; the server
+     * pages at a fixed 50 and ignores per_page, so only the first 50 were ever listed.
+     * Returns an array in HostBill's expected format: each row has username, domain,
+     * plan, status.
      *
      * Mirrors ListAccounts() in the WHMCS provisioning module.
      *
@@ -2063,42 +2069,34 @@ class paneldns extends HostingModule
             return [];
         }
 
+        try {
+            $resp = $this->api->getAllPages('/api/v1/sub-clients');
+        } catch (\Throwable $e) {
+            error_log('[paneldns-hostbill] getAccounts: API exception: ' . get_class($e));
+            return [];
+        }
+
+        // As before, a failure part-way returns the rows read so far.
+        if (!$resp['ok']) {
+            error_log('[paneldns-hostbill] getAccounts: listing stopped early: ' . ($resp['error'] ?? 'API error'));
+        }
+        if ($resp['truncated']) {
+            error_log('[paneldns-hostbill] getAccounts: more than ' . PanelDnsApiHb::MAX_PAGES . ' pages; the rest were not listed.');
+        }
+
         $accounts = [];
-        $page     = 1;
-        $maxPages = 50;
-
-        do {
-            try {
-                $resp = $this->api->get('/api/v1/sub-clients', [
-                    'page'     => $page,
-                    'per_page' => 100,
-                ]);
-            } catch (\Throwable $e) {
-                error_log('[paneldns-hostbill] getAccounts: API exception on page ' . $page . ': ' . get_class($e));
-                break;
-            }
-
-            if (!$resp['ok'] || empty($resp['data'])) {
-                break;
-            }
-
-            foreach ($resp['data'] as $sc) {
-                $accounts[] = [
-                    // HostBill uses 'username' as the unique identifier column.
-                    'username' => (string) ($sc['email'] ?? ''),
-                    // 'domain' is used as the display name / label in HostBill.
-                    'domain'   => (string) ($sc['name'] ?? ''),
-                    // 'plan' maps to the zone limit so admins can see the quota tier.
-                    'plan'     => (string) ($sc['zone_limit'] ?? ''),
-                    // 'status' maps to active/suspended directly.
-                    'status'   => (string) ($sc['status'] ?? 'active'),
-                ];
-            }
-
-            // Stop if there are fewer results than a full page — no next page.
-            $hasMore = count($resp['data']) >= 100;
-            $page++;
-        } while ($hasMore && $page <= $maxPages);
+        foreach ($resp['data'] as $sc) {
+            $accounts[] = [
+                // HostBill uses 'username' as the unique identifier column.
+                'username' => (string) ($sc['email'] ?? ''),
+                // 'domain' is used as the display name / label in HostBill.
+                'domain'   => (string) ($sc['name'] ?? ''),
+                // 'plan' maps to the zone limit so admins can see the quota tier.
+                'plan'     => (string) ($sc['zone_limit'] ?? ''),
+                // 'status' maps to active/suspended directly.
+                'status'   => (string) ($sc['status'] ?? 'active'),
+            ];
+        }
 
         return $accounts;
     }
