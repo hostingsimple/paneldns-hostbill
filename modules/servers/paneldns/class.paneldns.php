@@ -1189,14 +1189,6 @@ class paneldns extends HostingModule
                 . 'Please contact support to restore access.</div>';
         }
 
-        // GDPR consent banner (CONSENT-R-02): show when sub-client has not accepted
-        // the current terms, mirrors paneldns_requires_consent in the WHMCS template.
-        if ((bool) ($sub['requires_consent'] ?? false) && !empty($sub['portal_sso_url'])) {
-            $out .= '<div class="alert alert-warning"><strong>Action required:</strong> '
-                . 'Please <a href="' . $this->h($sub['portal_sso_url']) . '" target="_blank" rel="noopener noreferrer">'
-                . 'review and accept</a> the updated Terms of Service for your PanelDNS portal.</div>';
-        }
-
         // Usage cards.
         $zonesUsed  = (int) ($usage['zones']   ?? 0);
         $zonesLimit = (int) ($limits['zones']  ?? 0);
@@ -1280,14 +1272,13 @@ class paneldns extends HostingModule
         }
 
         $out .= '<table class="table table-striped table-hover" style="font-size:13px;">'
-            . '<thead><tr><th>Zone Name</th><th>Status</th><th>Records</th><th>Actions</th></tr></thead>'
+            . '<thead><tr><th>Zone Name</th><th>Status</th><th>Actions</th></tr></thead>'
             . '<tbody>';
 
         foreach ($zones as $zone) {
             $zid      = (int) ($zone['id'] ?? 0);
             $name     = (string) ($zone['name'] ?? '');
             $zstatus  = (string) ($zone['status'] ?? 'active');
-            $recCount = (int) ($zone['record_count'] ?? 0);
             $zcolour  = $zstatus === 'active' ? '#0a7' : '#c80';
 
             $recordsUrl = $this->pageUrl('records') . '&zone=' . $zid;
@@ -1297,7 +1288,6 @@ class paneldns extends HostingModule
                 . '<td>' . $this->h($name) . '</td>'
                 . '<td><span style="color:' . $this->h($zcolour) . ';font-weight:600;text-transform:capitalize;">'
                 .     $this->h($zstatus) . '</span></td>'
-                . '<td>' . $this->h($recCount) . '</td>'
                 . '<td>'
                 .     '<a href="' . $this->h($recordsUrl) . '" class="btn btn-xs btn-primary">Manage</a> '
                 .     '<a href="' . $this->h($exportUrl)  . '" class="btn btn-xs btn-default">Export</a> '

@@ -232,14 +232,12 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 - **Zone health widget** — surfaces any zones not in `active` state so problems are visible
   immediately. Non-fatal if the API is unavailable.
 - **Suspension notice** — red alert when the sub-client account is suspended.
-- **GDPR consent banner** — yellow warning with a portal SSO link when `sub_client.requires_consent`
-  is `true` (prompts the client to re-accept updated terms).
 - **Manage DNS Zones** button → zones list.
 - **Open Full Portal** button → SSO redirect to the full PanelDNS portal.
 
 ### Zones List
 
-- Table of all zones (name, status, record count), every page of `GET /api/v1/zones`
+- Table of all zones (name, status), every page of `GET /api/v1/zones`
   (50 per page, up to 5,000 zones).
 - Per-zone **Manage** (records page), **Export** (BIND download), **Delete** (with JS confirm).
   When PanelDNS deletes the zone but its DNS server refused, the `warning` it returns is
