@@ -1048,14 +1048,20 @@ class paneldns extends HostingModule
             ? $this->h($lastSync)
             : '<span style="color:#9ca3af;">—</span>';
 
-        // ZONE-LIST-01: fetch up to 20 zone names for this sub-client.
+        // ZONE-LIST-01 / ADMIN-PAGE-01 (v2.5.2): the first page of zone names. /api/v1/zones
+        // pages at a fixed 50 and ignores per_page; the module sent per_page=20 and said
+        // "… and more" after 20 rows, so it said so for 20-50 zones it had all shown. The
+        // remainder now comes from meta.total.
         $zoneNames = '<span style="color:#9ca3af;">—</span>';
-        $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 20]);
-        if ($zonesResp['ok'] && !empty($zonesResp['data'])) {
-            $names     = array_map(fn ($z) => $this->h($z['name'] ?? ''), $zonesResp['data']);
+        $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
+        if ($zonesResp['ok'] && !empty($zonesResp['data']) && is_array($zonesResp['data'])) {
+            $rows      = array_values(array_filter($zonesResp['data'], 'is_array'));
+            $names     = array_map(fn ($z) => $this->h($z['name'] ?? ''), $rows);
             $zoneNames = implode('<br>', $names);
-            if (count($names) >= 20) {
-                $zoneNames .= '<br><em style="color:#9ca3af;font-size:11px;">… and more</em>';
+            $total     = (int) ($zonesResp['meta']['total'] ?? 0);
+            if ($total > count($names)) {
+                $zoneNames .= '<br><em style="color:#9ca3af;font-size:11px;">… and '
+                    . $this->h(number_format($total - count($names))) . ' more</em>';
             }
         }
 
@@ -1216,8 +1222,9 @@ class paneldns extends HostingModule
         }
 
         // Zone health widget: surface only troubled zones so client sees problems first.
+        // ADMIN-PAGE-01: the first page (a fixed 50); per_page=20 was ignored.
         try {
-            $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 20]);
+            $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
             if ($zonesResp['ok'] && !empty($zonesResp['data'])) {
                 $troubled = array_filter($zonesResp['data'], fn ($z) => ($z['status'] ?? 'active') !== 'active');
                 if (!empty($troubled)) {

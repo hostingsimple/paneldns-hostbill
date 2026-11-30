@@ -196,7 +196,7 @@ When viewing a service in the HostBill admin area, the module renders a usage ta
 | Zones used / limit | `usage.zones` / `limits.zones` + colour-coded progress bar |
 | Records used / limit | `usage.records` / `limits.records` + colour-coded progress bar |
 | Last sync | `usage.last_synced_at` |
-| Zones | Zone names from the first page of `GET /api/v1/zones` (up to 50; the API ignores `per_page`) |
+| Zones | Zone names from the first page of `GET /api/v1/zones` (up to 50; the API ignores `per_page`), then "… and N more" from `meta.total` |
 
 **Progress bars** are colour-coded: blue (< 75%), amber (75–90%), red (≥ 90%).
 
@@ -229,8 +229,8 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 - **Nameservers widget** — "Point your domains here" card: the product's NS overrides, else
   the org's `effective` nameservers (verified white-label, else server group, else platform
   defaults).
-- **Zone health widget** — surfaces any zones not in `active` state so problems are visible
-  immediately. Non-fatal if the API is unavailable.
+- **Zone health widget** — surfaces any zones not in `active` state among the first 50 so
+  problems are visible immediately. Non-fatal if the API is unavailable.
 - **Suspension notice** — red alert when the sub-client account is suspended.
 - **Manage DNS Zones** button → zones list.
 - **Open Full Portal** button → SSO redirect to the full PanelDNS portal.
