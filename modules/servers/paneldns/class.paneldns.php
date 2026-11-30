@@ -1268,7 +1268,8 @@ class paneldns extends HostingModule
             . '</div></div>';
 
         if (!$resp['ok']) {
-            $out .= '<div class="alert alert-danger">Could not load zones: ' . $this->h($resp['error'] ?? 'API error') . '</div>';
+            // ERR-LEAK-01: generic on 0/5xx, the detail to the error log.
+            $out .= '<div class="alert alert-danger">Could not load zones: ' . $this->h($this->apiError($resp, 'API error')) . '</div>';
             return $out;
         }
 
@@ -1353,7 +1354,8 @@ class paneldns extends HostingModule
         }
 
         if (!$records['ok']) {
-            $out .= '<div class="alert alert-danger">Could not load records: ' . $this->h($records['error'] ?? 'API error') . '</div>';
+            // ERR-LEAK-01: generic on 0/5xx, the detail to the error log.
+            $out .= '<div class="alert alert-danger">Could not load records: ' . $this->h($this->apiError($records, 'API error')) . '</div>';
         } elseif (empty($recs)) {
             $out .= '<div class="alert alert-info">No records yet. Add one below.</div>';
         } else {
@@ -2609,10 +2611,42 @@ class paneldns extends HostingModule
             . '</div>';
     }
 
+    /**
+     * ERR-LEAK-01: what a client sees when PanelDNS, or the DNS server behind it, failed
+     * (no answer, or HTTP 5xx). The detail goes to the error log. Same text as
+     * paneldns-reseller-whmcs's EmbeddedDnsManager::MSG_SERVER_ERROR.
+     */
+    const MSG_SERVER_ERROR = 'The DNS server could not complete this request. Please try again later.';
+
     /** FIX-M17: cap API error strings before use in flash messages. */
     private function apiError(array $resp, string $fallback = 'Unknown error.'): string
     {
-        return substr((string) ($resp['error'] ?? $fallback), 0, 256);
+        return self::clientError($resp, $fallback, 'service#' . $this->serviceId());
+    }
+
+    /**
+     * ERR-LEAK-01 (v2.5.2, as paneldns-reseller-whmcs 1.9.6): the text a CLIENT may see for
+     * a failed PanelDNS call.
+     *
+     * No answer (status 0: a cURL error naming the host, or the SSRF guard) or HTTP 5xx:
+     * MSG_SERVER_ERROR, with the detail written to the error log. PanelDNS passes
+     * DNS-provider exception text through on those (zone export and import answer 502 with
+     * the provider's message), which can name internal hosts, paths and provider
+     * responses; up to 2.5.1 it reached the client verbatim. A 4xx (validation, quota, a
+     * rate limit, not found) is PanelDNS's own wording and is shown, capped at 256.
+     *
+     * @internal public for the stub test.
+     */
+    public static function clientError(array $resp, string $fallback, string $context = 'client'): string
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        $detail = (string) ($resp['error'] ?? '');
+        if ($status === 0 || $status >= 500) {
+            error_log('[paneldns-hostbill] client-area PanelDNS error (' . $context . ', HTTP ' . $status . '): '
+                . substr($detail, 0, 1000));
+            return self::MSG_SERVER_ERROR;
+        }
+        return substr($detail !== '' ? $detail : $fallback, 0, 256);
     }
 
     // ── Welcome email ─────────────────────────────────────────────────────────
