@@ -62,6 +62,10 @@ class paneldns extends HostingModule
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
 
+    /** PASS-02: PanelDNS's sub-client password rule (SubClientController::store, min:12 max:255). */
+    const PASSWORD_MIN = 12;
+    const PASSWORD_MAX = 255;
+
 
     /**
      * Server fields shown in Settings → Apps when configuring the server.
@@ -313,10 +317,9 @@ class paneldns extends HostingModule
         $legalResp    = $this->api->getResellerLegalVersion();
         $legalVersion = ($legalResp['ok'] ?? false) ? (string) ($legalResp['data']['version'] ?? '') : '';
 
-        // PASS-01: use the HostBill-provided service password if available (mirrors
-        // $params['password'] in the WHMCS module); otherwise generate a random one.
-        $servicePassword = trim((string) ($this->account_details['password'] ?? ''));
-        $password        = $servicePassword !== '' ? $servicePassword : bin2hex(random_bytes(12));
+        // PASS-01 / PASS-02: send the HostBill service password when PanelDNS will take it;
+        // otherwise a random one. See subClientPassword().
+        [$password, $generated] = self::subClientPassword((string) ($this->account_details['password'] ?? ''));
 
         $clientEmail = trim((string) ($this->client_data['email'] ?? ''));
 
@@ -355,6 +358,16 @@ class paneldns extends HostingModule
 
         // Persist sub-client ID in per-account details so all future hooks can find it.
         $this->details['option1']['value'] = (string) $newId;
+
+        // PASS-02: the HostBill password was not usable, so the customer's PanelDNS
+        // password is one nobody knows. They get in by single sign-on (the client-area
+        // buttons and the welcome email link) or Forgot password on the portal.
+        if ($generated) {
+            $this->addInfo('PanelDNS: the service password is not between ' . self::PASSWORD_MIN . ' and '
+                . self::PASSWORD_MAX . ' characters, which PanelDNS requires, so the sub-client got a random '
+                . 'password instead. The password HostBill shows will not work on the PanelDNS portal; the '
+                . 'customer signs in from the client area (single sign-on) or uses Forgot password.');
+        }
 
         // NS-NOTES-01: surface assigned nameservers to admin via addInfo() so
         // support staff can tell the client where to point their domain without
@@ -2204,6 +2217,30 @@ class paneldns extends HostingModule
      *     sub-client email is unique within the reseller's org)
      * A 422 for a malformed email is NOT a conflict and is reported as a plain failure.
      */
+    /**
+     * PASS-01 / PASS-02: the password to create a sub-client with.
+     *
+     * PanelDNS refuses a sub-client password shorter than 12 or longer than 255
+     * characters (422, SubClientController::store), and HostBill's default generated
+     * service passwords are often shorter, so Create failed for them. A password PanelDNS
+     * would refuse is replaced with a random 32-character one; the second element says
+     * so, and the caller tells the admin. The client is not locked out: SSO (ssoLogin(),
+     * the client-area buttons, the welcome email) never needs the password.
+     *
+     * @return array{0: string, 1: bool} [password, generated]
+     */
+    private static function subClientPassword(string $servicePassword): array
+    {
+        $servicePassword = trim($servicePassword);
+        $length          = mb_strlen($servicePassword, 'UTF-8');
+        if ($length >= self::PASSWORD_MIN && $length <= self::PASSWORD_MAX) {
+            return [$servicePassword, false];
+        }
+
+        // An empty service password is the old "generate one" case: nothing to tell.
+        return [bin2hex(random_bytes(16)), $servicePassword !== ''];
+    }
+
     private static function isEmailConflict(array $resp): bool
     {
         $status = (int) ($resp['status'] ?? 0);
@@ -2618,7 +2655,8 @@ class paneldns extends HostingModule
             . ($orgSlug   ? "Organisation slug: {$orgSlug}\n\n" : '')
             . (!empty($ns) ? "Your nameservers:\n" . implode("\n", $ns) . "\n\n" : '')
             . ($soaEmail   ? "SOA Contact Email:\n{$soaEmail}\n\n" : '')
-            . "To log in again later, use your portal URL directly.\n\nThank you.";
+            . "To log in again later, use the PanelDNS button in your client area, or your portal URL "
+            . "directly (use Forgot password there if you have no PanelDNS password).\n\nThank you.";
 
         if (class_exists('Emails')) {
             // HostBill Emails component — preferred.
