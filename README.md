@@ -89,7 +89,7 @@ Copy the `includes/` folder into your HostBill installation root so that
 | **NS4 Hostname** | option7 | Vanity nameserver 4 (optional). |
 | **SOA Email** | option8 | SOA contact email for new zones. Optional — defaults to a sensible value if blank. |
 | **Auto-Create Zone on Domain Order** | option9 | Check to automatically create a zone matching the service domain when the order is placed. |
-| **Auto-Delete Zone on Domain Expiry** | option10 | When HostBill terminates the service's **domain** (`terminateDomain()`), delete the one zone with that domain's name from this sub-client. It does not affect service termination: since PanelDNS 3.106.1, deleting the sub-client (Terminate) deletes all of its zones server-side whatever this option says, except Panel Sync zones, which go back to the org. |
+| **Auto-Delete Zone on Domain Expiry** | option10 | When HostBill terminates the service's **domain** (`terminateDomain()`), delete the one zone with that domain's name from this sub-client (looked up with `GET /api/v1/zones?name=…`, an exact match). It does not affect service termination: since PanelDNS 3.106.1, deleting the sub-client (Terminate) deletes all of its zones server-side whatever this option says, except Panel Sync zones, which go back to the org. |
 | **Termination Grace Period (Days)** | option11 | Days to wait before permanently deleting the sub-client after a Terminate event. `0` = delete immediately (default). During the grace period the sub-client is suspended. Maximum: 365 days. |
 
 4. Save the product.

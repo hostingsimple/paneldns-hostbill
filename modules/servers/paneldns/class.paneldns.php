@@ -1910,8 +1910,15 @@ class paneldns extends HostingModule
     /**
      * DOMAIN-02 helper: find and delete the zone for this sub-client.
      *
-     * Calls GET /api/v1/zones?search={domain}&sub_client_id={id}&per_page=5
-     * to locate the zone, then DELETE /api/v1/zones/{id}. Non-fatal.
+     * Calls GET /api/v1/zones?name={domain}&sub_client_id={id} to locate the zone, then
+     * DELETE /api/v1/zones/{id}. Non-fatal.
+     *
+     * ZONE-LOOKUP-01 (v2.5.2): `name` is PanelDNS's exact, case-insensitive match
+     * (ZoneController::index lower-cases it). The module sent `search`, a substring match,
+     * with `per_page=5`, which /zones ignores (fixed 50 per page): with more than 50 zones
+     * containing the domain (example.com inside sub.example.com, myexample.com, …) the
+     * exact zone could be off the first page and the delete was silently skipped. A failed
+     * lookup is now logged and reported, not treated as "already gone".
      */
     private function doAutoDeleteZone(string $domain): bool
     {
@@ -1923,20 +1930,25 @@ class paneldns extends HostingModule
 
         try {
             $search = $this->api->get('/api/v1/zones', [
-                'search'        => $domain,
+                'name'          => strtolower($domain),
                 'sub_client_id' => $subClientId,
-                'per_page'      => 5,
             ]);
 
-            if (!$search['ok'] || empty($search['data'])) {
-                // Zone not found — treat as success (already gone).
-                return true;
+            if (!$search['ok']) {
+                error_log('[paneldns-hostbill] doAutoDeleteZone: zone lookup failed for "' . $domain . '": '
+                    . ($search['error'] ?? 'unknown'));
+                return false;
+            }
+            if (empty($search['data']) || !is_array($search['data'])) {
+                return true; // no such zone: already gone
             }
 
-            // Find the exact match by name.
+            // Belt and braces: the exact name, and this sub-client's zone.
             $zoneId = 0;
             foreach ($search['data'] as $z) {
-                if (strtolower((string) ($z['name'] ?? '')) === strtolower($domain)) {
+                if (is_array($z)
+                    && strtolower((string) ($z['name'] ?? '')) === strtolower($domain)
+                    && (int) ($z['sub_client_id'] ?? 0) === $subClientId) {
                     $zoneId = (int) ($z['id'] ?? 0);
                     break;
                 }
