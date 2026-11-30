@@ -3,6 +3,9 @@
 /**
  * paneldns — HostBill server module for selling PanelDNS sub-client DNS hosting.
  *
+ * v2.5.2 — generic client errors on 0/5xx (ERR-LEAK-01); JS-string delete confirm;
+ *           exact ?name= auto-delete lookup; cache keys by server; first-page admin
+ *           zone list; welcome email sent without the link when SSO fails.
  * v2.5.1 — API parity with PanelDNS 3.152.0: zone import sends zone_file (51,200-char
  *           cap); every list pages by the API's meta; short service passwords replaced;
  *           effective nameservers; zone-delete warnings shown.
@@ -61,7 +64,7 @@ class paneldns extends HostingModule
     protected $description = 'PanelDNS — Sub-client DNS Hosting (Reseller)';
 
     /** Module version — bump in lockstep with the repo release tag. */
-    protected $version = '2.5.1';
+    protected $version = '2.5.2';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
