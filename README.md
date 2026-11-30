@@ -82,7 +82,7 @@ Copy the `includes/` folder into your HostBill installation root so that
 |---|---|---|
 | **Zone Limit** | option1 | Maximum number of DNS zones the sub-client can create. `0` = unlimited (inherits reseller plan). Default: `5`. |
 | **Max Records Per Zone** | option2 | Maximum records per zone. `0` = unlimited. Default: `100`. |
-| **Send Welcome Email** | option3 | Check to email a one-time SSO login link to the customer immediately after provisioning. |
+| **Send Welcome Email** | option3 | Check to email a one-time SSO login link to the customer immediately after provisioning. If PanelDNS cannot issue the link, the email is still sent without it (portal URL, sign in from the client area or use Forgot password) and the reason goes to the server error log. |
 | **NS1 Hostname** | option4 | Vanity nameserver 1 (e.g. `ns1.myhosting.com`). Optional — leave blank to use PanelDNS defaults. |
 | **NS2 Hostname** | option5 | Vanity nameserver 2. |
 | **NS3 Hostname** | option6 | Vanity nameserver 3 (optional). |
@@ -180,7 +180,9 @@ Clients can also navigate to their portal directly from the embedded DNS manager
 **Open Full Portal** button (JavaScript `window.location.href` redirect).
 
 Admin staff can trigger a resend of the welcome email (which includes a fresh SSO link)
-via the **Resend Welcome Email** button on the service page.
+via the **Resend Welcome Email** button on the service page. If no link can be minted, the
+email goes out without one and the admin is told; a platform-administrator refusal is
+reported to the admin and nothing is sent.
 
 ## Admin Detail Panel
 

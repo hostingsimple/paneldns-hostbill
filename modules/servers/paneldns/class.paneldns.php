@@ -552,18 +552,17 @@ class paneldns extends HostingModule
                 . "Check the PanelDNS Sub-client ID on this service (#{$id}).");
             return false;
         }
-        if (
-            !$sso['ok']
-            || empty($sso['data']['login_url'])
-            || !str_starts_with((string) ($sso['data']['login_url'] ?? ''), 'https://')
-        ) {
-            $this->addError('PanelDNS: could not generate portal login link.');
-            return false;
+        // WELCOME-NOLINK-01: one mint (it used to mint here and again in sendWelcomeEmail()),
+        // and a failed mint still sends the email, without the link.
+        $withLink = $this->sendWelcomeEmail($id, $sso);
+        $email    = $this->client_data['email'] ?? '';
+        if ($withLink) {
+            $this->addInfo("PanelDNS: welcome email resent to {$email}.");
+        } else {
+            $this->addInfo("PanelDNS: welcome email resent to {$email} without a login link: PanelDNS could not "
+                . 'issue one (see the error log). It tells the customer to sign in from the client area or use '
+                . 'Forgot password on the portal.');
         }
-
-        $this->sendWelcomeEmail($id);
-        $email = $this->client_data['email'] ?? '';
-        $this->addInfo("PanelDNS: welcome email resent to {$email}.");
         return true;
     }
 
@@ -2693,27 +2692,32 @@ class paneldns extends HostingModule
      *
      * Matches PanelDnsResellerService::sendWelcomeEmail() in the WHMCS module
      * using the same context fields (portal_url, org_slug, nameservers, soa_email).
+     *
+     * WELCOME-NOLINK-01 (v2.5.2): when the SSO link cannot be minted, the email is still
+     * sent, without the link: it gives the portal URL and says to sign in from the client
+     * area or use Forgot password, and the SSO failure goes to the error log. Up to 2.5.1
+     * a failed mint (a PanelDNS hiccup, a sub-client not yet active) meant no welcome email
+     * at all, silently, and the customer was never told their nameservers.
+     *
+     * @param array|null $sso an sso-token response the caller already minted (resendWelcome),
+     *                        or null to mint one here
+     * @return bool true when the email carries a login link
      */
-    private function sendWelcomeEmail(int $subClientId): void
+    private function sendWelcomeEmail(int $subClientId, ?array $sso = null): bool
     {
-        $sso = $this->api->mintSubClientSsoToken($subClientId);
-
-        if (self::isSsoRefusedPlatformAdmin($sso)) {
-            error_log('[paneldns-hostbill] welcome email not sent for sub-client #' . $subClientId
-                . ': PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin).');
-            return;
-        }
+        $sso ??= $this->api->mintSubClientSsoToken($subClientId);
 
         // SEC: validate returned URL scheme — prevents javascript:/data: injection.
-        if (
-            !$sso['ok']
-            || empty($sso['data']['login_url'])
-            || !str_starts_with((string) ($sso['data']['login_url'] ?? ''), 'https://')
-        ) {
-            return; // logged by PanelDnsApiHb; welcome email is best-effort
+        $loginUrl = (string) ($sso['data']['login_url'] ?? '');
+        if (!($sso['ok'] ?? false) || !str_starts_with($loginUrl, 'https://')) {
+            $loginUrl = '';
+            $why = self::isSsoRefusedPlatformAdmin($sso)
+                ? 'PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin)'
+                : 'HTTP ' . (int) ($sso['status'] ?? 0) . ': '
+                    . substr((string) ($sso['error'] ?? 'no https login_url in the reply'), 0, 200);
+            error_log('[paneldns-hostbill] welcome email for sub-client #' . $subClientId
+                . ' sent without a login link: the SSO link could not be minted (' . $why . ').');
         }
-
-        $loginUrl = (string) $sso['data']['login_url'];
 
         // Pull portal URL + org slug from /api/v1/summary.
         $portalUrl = '';
@@ -2730,9 +2734,15 @@ class paneldns extends HostingModule
         $email    = $this->client_data['email'] ?? '';
 
         $subject = 'Your PanelDNS DNS Hosting Account is Ready';
+        $signIn  = $loginUrl !== ''
+            ? "Log in now (link valid for 60 seconds):\n{$loginUrl}\n\n"
+            // WELCOME-NOLINK-01: no link could be minted; say how to get in instead.
+            : 'To sign in, use the PanelDNS button in your client area'
+                . ($portalUrl ? ', or open your portal URL below' : '')
+                . ". If you do not know your PanelDNS password, use Forgot password on the portal to set one.\n\n";
         $body    = "Hello,\n\n"
             . "Your PanelDNS DNS hosting account has been set up.\n\n"
-            . "Log in now (link valid for 60 seconds):\n{$loginUrl}\n\n"
+            . $signIn
             . ($portalUrl ? "Portal URL:\n{$portalUrl}\n\n" : '')
             . ($orgSlug   ? "Organisation slug: {$orgSlug}\n\n" : '')
             . (!empty($ns) ? "Your nameservers:\n" . implode("\n", $ns) . "\n\n" : '')
@@ -2756,6 +2766,8 @@ class paneldns extends HostingModule
             // Last-resort fallback — plain PHP mail().
             @mail($email, $subject, $body);
         }
+
+        return $loginUrl !== '';
     }
 
     // ── HTML helpers ──────────────────────────────────────────────────────────
