@@ -1,5 +1,61 @@
 # Changelog
 
+## v2.5.1 — 2026-11-30
+
+API parity with PanelDNS 3.152.0. Each fix was checked against the PanelDNS Reseller API
+source.
+
+### Fixed
+
+- **Zone import never worked (IMPORT-API-01).** `POST /api/v1/zones/{id}/import` requires
+  `zone_file`; the module sent `bind`, so every import failed validation. It also allowed
+  512 KB where PanelDNS accepts 51,200 characters, and read `data.imported`, which the
+  endpoint does not return (`data` is null). It now sends `zone_file`, refuses a longer file
+  before sending (counted in characters, `maxlength` on the textarea) and says
+  "Zone file imported.". The form no longer says the import only adds records: some DNS
+  servers replace records that are not in the file.
+- **Account import listed only 50 sub-clients (PAGE-01).** `getAccounts()` sent
+  `per_page=100` and stopped on a page shorter than 100 rows. `/api/v1/sub-clients` pages at
+  a fixed 50 and ignores `per_page`, so the first page always looked like the last. It now
+  pages by the API's `meta` (`page`, `per_page`, `total`) through the new
+  `PanelDnsApiHb::getAllPages()`, up to 100 pages.
+- **Zone list and import picker showed 50 zones; the records page 200 records (PAGE-01).**
+  They read one page. All three read every page now; records at 500 per page.
+- **Create failed for a service password under 12 characters (PASS-02).** PanelDNS requires
+  12 to 255 characters and answered 422. A password outside that range is now replaced with
+  a random 32-character one, and Create's info message tells the admin. The customer signs
+  in by SSO (client area, welcome email) or Forgot password; the welcome email now says so.
+- **Nameservers could be unverified white-label names (NS-EFFECTIVE-01).** The service info
+  message, welcome email and nameserver cards read `nameservers` from
+  `GET /api/v1/org/nameservers`, the configured white-label names whether verified or not.
+  They now read `effective` (verified white-label, else the server group's, else the
+  platform defaults) and fall back to `nameservers` on servers older than 3.152.0. Product
+  NS overrides (option4–7) still win.
+- **A refused zone delete said "Zone deleted." (DELETE-WARN-01).** A 200 with a `warning`
+  (deleted in PanelDNS, the DNS server refused, the nightly purge retries) now shows the
+  warning. Found in this pass, not in the original list.
+
+### Changed
+
+- `PanelDnsApiHb::shapeResponse()` results carry `meta` and `warning`.
+- README: the token scopes are `sub_clients:read/write`, `zones:read/write` and
+  `records:read/write` (the embedded DNS manager and domain zone hooks need the zone and
+  record scopes), and the token is the whole `<id>|pdns_…` value. option10 "Auto-Delete
+  Zone on Domain Expiry" deletes the domain's zone on `terminateDomain()`; it never governed
+  service termination, and since PanelDNS 3.106.1 deleting a sub-client deletes its zones
+  server-side except Panel Sync zones. The import path is `/zones/{id}/import`.
+
+### Tested
+
+A standalone script with `HostingModule` stubbed and the HTTP layer replaced by a
+`PanelDnsApiHb` subclass (not committed): **30 passed**. It covers paging (3 pages, no
+`meta`, the page bound, a failure part-way through `getAccounts()`), the zone list, picker
+and records page, `effective` versus `nameservers` and product overrides, the import field,
+cap and multibyte count, the password rule and a full `doCreate()` with a short password, and
+the zone-delete warning. `php -l` on every changed file. Not run on a live HostBill install.
+
+---
+
 ## v2.5.0 — 2026-11-17
 
 Security release. **Upgrade promptly, and run PanelDNS 3.104.1 or later.**

@@ -19,8 +19,14 @@ the HostBill client portal.
 - HostBill 5.x or later
 - PHP 8.2+
 - cURL extension enabled
-- An active PanelDNS **reseller** account with a Sanctum API token
-  (PanelDNS Dashboard → API Tokens → Create Token, scope: `sub_clients:read sub_clients:write`)
+- An active PanelDNS **reseller** account with an API token
+  (PanelDNS Dashboard → API Tokens → Create Token) with the scopes `sub_clients:read`,
+  `sub_clients:write`, `zones:read`, `zones:write`, `records:read` and `records:write`.
+  Provisioning needs the sub-client scopes; the embedded DNS manager and the domain zone
+  hooks need the zone and record scopes.
+- Checked against the PanelDNS **3.152.0** API. The nameserver lists use `effective` from
+  `GET /api/v1/org/nameservers`, which 3.152.0 added; on an older server the module shows
+  the org's configured nameservers instead.
 - **PanelDNS 3.104.1 or later** on the server. Module v2.5.0 stops linking HostBill services
   to existing PanelDNS accounts by email (see [Security Notes](#security-notes)). PanelDNS
   before 3.104.1 still attaches an existing account when a Platform API caller creates an
@@ -61,7 +67,7 @@ Copy the `includes/` folder into your HostBill installation root so that
 | Field | Description |
 |---|---|
 | **PanelDNS Base URL** | Full URL of your PanelDNS install, e.g. `https://my.paneldns.io` |
-| **Reseller API Key** | Your Sanctum Bearer token from PanelDNS Dashboard → API Tokens. Scopes required: `sub_clients:read sub_clients:write`. |
+| **Reseller API Key** | Your API token from PanelDNS Dashboard → API Tokens, the whole value (`<id>|pdns_…`). Scopes required: `sub_clients:read`, `sub_clients:write`, `zones:read`, `zones:write`, `records:read`, `records:write`. |
 | **Verify TLS Certificate** | Recommended: **ON**. Disable only for self-signed certs in development. |
 
 5. Click **Test Connection** to verify the credentials.
@@ -83,7 +89,7 @@ Copy the `includes/` folder into your HostBill installation root so that
 | **NS4 Hostname** | option7 | Vanity nameserver 4 (optional). |
 | **SOA Email** | option8 | SOA contact email for new zones. Optional — defaults to a sensible value if blank. |
 | **Auto-Create Zone on Domain Order** | option9 | Check to automatically create a zone matching the service domain when the order is placed. |
-| **Auto-Delete Zone on Domain Expiry** | option10 | Check to automatically delete all sub-client zones when the service is terminated. |
+| **Auto-Delete Zone on Domain Expiry** | option10 | When HostBill terminates the service's **domain** (`terminateDomain()`), delete the one zone with that domain's name from this sub-client. It does not affect service termination: since PanelDNS 3.106.1, deleting the sub-client (Terminate) deletes all of its zones server-side whatever this option says, except Panel Sync zones, which go back to the org. |
 | **Termination Grace Period (Days)** | option11 | Days to wait before permanently deleting the sub-client after a Terminate event. `0` = delete immediately (default). During the grace period the sub-client is suspended. Maximum: 365 days. |
 
 4. Save the product.
@@ -95,11 +101,21 @@ Copy the `includes/` folder into your HostBill installation root so that
 | Create | `POST /api/v1/sub-clients` — provisions a new sub-client with zone and record limits |
 | Suspend | `PATCH /api/v1/sub-clients/{id}` `{status: "suspended"}` |
 | Unsuspend | `PATCH /api/v1/sub-clients/{id}` `{status: "active"}` |
-| Terminate | `DELETE /api/v1/sub-clients/{id}` (or suspend if grace > 0) |
+| Terminate | `DELETE /api/v1/sub-clients/{id}` (or suspend if grace > 0). PanelDNS 3.106.1+ deletes the sub-client's zones with it; Panel Sync zones are not deleted from DNS but go back to the org |
 | ChangePackage | `PATCH /api/v1/sub-clients/{id}` `{zone_limit, max_records}` |
 
 The PanelDNS Sub-client ID is stored in the **PanelDNS Sub-client ID** per-account field
 (`details.option1`). HostBill displays this in the service detail view.
+
+### Sub-client password
+
+PanelDNS requires a sub-client password of 12 to 255 characters. Create sends the HostBill
+service password when it fits. When it does not (HostBill's generated passwords are often
+shorter), the sub-client gets a random 32-character password instead, and Create says so in
+an info message. The password HostBill shows then does not work on the PanelDNS portal: the
+customer signs in by single sign-on from the client area or the welcome email, or sets a
+password with **Forgot password** on the portal. Before v2.5.1 Create failed with a 422 for
+such a password.
 
 ### Idempotent Create
 
@@ -180,7 +196,7 @@ When viewing a service in the HostBill admin area, the module renders a usage ta
 | Zones used / limit | `usage.zones` / `limits.zones` + colour-coded progress bar |
 | Records used / limit | `usage.records` / `limits.records` + colour-coded progress bar |
 | Last sync | `usage.last_synced_at` |
-| Zones | First 20 zone names fetched via `GET /api/v1/zones` |
+| Zones | Zone names from the first page of `GET /api/v1/zones` (up to 50; the API ignores `per_page`) |
 
 **Progress bars** are colour-coded: blue (< 75%), amber (75–90%), red (≥ 90%).
 
@@ -210,7 +226,9 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 ### Overview Page (default)
 
 - **Usage cards** — zones and records used vs. plan limits with colour-coded progress bars.
-- **Nameservers widget** — "Point your domains here" card showing NS1–NS4 hostnames.
+- **Nameservers widget** — "Point your domains here" card: the product's NS overrides, else
+  the org's `effective` nameservers (verified white-label, else server group, else platform
+  defaults).
 - **Zone health widget** — surfaces any zones not in `active` state so problems are visible
   immediately. Non-fatal if the API is unavailable.
 - **Suspension notice** — red alert when the sub-client account is suspended.
@@ -221,13 +239,17 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 
 ### Zones List
 
-- Table of all zones (name, status, record count).
+- Table of all zones (name, status, record count), every page of `GET /api/v1/zones`
+  (50 per page, up to 5,000 zones).
 - Per-zone **Manage** (records page), **Export** (BIND download), **Delete** (with JS confirm).
+  When PanelDNS deletes the zone but its DNS server refused, the `warning` it returns is
+  shown instead of "Zone deleted.".
 - **+ Add Zone** and **Import BIND** buttons.
 
 ### Records Page
 
-- Full record table with **Name**, **Type**, **Content**, **TTL**, **Priority** columns.
+- Full record table with **Name**, **Type**, **Content**, **TTL**, **Priority** columns
+  (every page, 500 records per request).
 - **Inline edit**: clicking Edit inline-expands an edit form in the table row.
 - **Add Record form** below the table.
 - **DNSSEC panel**: shows signing status, DS records (for registrar), enable/disable button.
@@ -242,8 +264,9 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 
 ### Zone Import
 
-- BIND-format text TEXTAREA for bulk record import.
-- Calls `POST /api/v1/zones/import` with the raw BIND text.
+- BIND-format text TEXTAREA, up to 51,200 characters (PanelDNS's limit).
+- Calls `POST /api/v1/zones/{id}/import` with `{zone_file: <text>}`.
+- Depending on the zone's DNS server, records missing from the file may be replaced.
 
 ### Zone Export
 
@@ -300,14 +323,14 @@ is responsible for acting on returned mismatches (e.g. calling `Suspend()` / `Un
 | Endpoint | Description |
 |---|---|
 | `GET /api/v1/summary` | Reseller account summary (used by Test Connection) |
-| `GET /api/v1/org/nameservers` | Authoritative nameservers for this reseller org |
+| `GET /api/v1/org/nameservers` | Nameservers for this reseller org (`effective`, else `nameservers`) |
 | `GET /api/v1/legal-version` | Current ToS version for GDPR stamping at create time |
 | `POST /api/v1/sub-clients` | Create a new sub-client |
 | `PATCH /api/v1/sub-clients/{id}` | Update sub-client (status, limits) |
 | `DELETE /api/v1/sub-clients/{id}` | Delete a sub-client |
 | `GET /api/v1/sub-clients/{id}/summary` | Usage summary (zones, records, limits) |
 | `POST /api/v1/sub-clients/{id}/sso-token` | Mint a one-time SSO login URL |
-| `GET /api/v1/zones` | List zones (filtered by `sub_client_id`) |
+| `GET /api/v1/zones` | List zones (filtered by `sub_client_id`; fixed 50 per page) |
 | `POST /api/v1/zones` | Create a zone |
 | `DELETE /api/v1/zones/{id}` | Delete a zone |
 | `GET /api/v1/zones/{id}/records` | List records for a zone |
@@ -315,11 +338,12 @@ is responsible for acting on returned mismatches (e.g. calling `Suspend()` / `Un
 | `PUT /api/v1/zones/{id}/records/{rid}` | Update a record |
 | `DELETE /api/v1/zones/{id}/records/{rid}` | Delete a record |
 | `GET /api/v1/zones/{id}/export` | Export zone as BIND text |
-| `POST /api/v1/zones/import` | Import a zone from BIND text |
+| `POST /api/v1/zones/{id}/import` | Import BIND text into a zone (`zone_file`, max 51,200 characters) |
 | `GET /api/v1/zones/{id}/dnssec` | DNSSEC status + DS records |
 | `POST /api/v1/zones/{id}/dnssec` | Enable/disable DNSSEC |
 
-Authentication: `Authorization: Bearer {RESELLER_API_TOKEN}` on every request.
+Authentication: `Authorization: Bearer {RESELLER_API_TOKEN}` on every request. `getAccounts()`
+lists every page of `GET /api/v1/sub-clients` (fixed 50 per page, up to 5,000).
 
 ## File Structure
 

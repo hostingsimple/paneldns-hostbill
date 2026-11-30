@@ -3,6 +3,9 @@
 /**
  * paneldns — HostBill server module for selling PanelDNS sub-client DNS hosting.
  *
+ * v2.5.1 — API parity with PanelDNS 3.152.0: zone import sends zone_file (51,200-char
+ *           cap); every list pages by the API's meta; short service passwords replaced;
+ *           effective nameservers; zone-delete warnings shown.
  * v2.5.0 — SEC-LINK-01: never link a service to an existing sub-client by email.
  *           Bulk Sync reports email matches for an admin to verify instead of
  *           linking them; Create explains an email conflict instead of failing blind.
@@ -26,8 +29,9 @@
  *   - Client SSO             → POST /api/v1/sub-clients/{id}/sso-token → 302 redirect
  *
  * Authentication: a per-user Sanctum Bearer token issued by the reseller's
- * PanelDNS dashboard (Dashboard → API Tokens). Scopes required:
- * sub_clients:write, sub_clients:read.
+ * PanelDNS dashboard (Dashboard → API Tokens), of the form `<id>|pdns_…`. Scopes
+ * required: sub_clients:read/write, zones:read/write, records:read/write (the
+ * embedded DNS manager and the domain zone hooks call /zones and /records).
  *
  * HostBill conventions:
  *   - Class name MUST match the file name (without class. prefix and .php).
@@ -57,7 +61,15 @@ class paneldns extends HostingModule
     protected $description = 'PanelDNS — Sub-client DNS Hosting (Reseller)';
 
     /** Module version — bump in lockstep with the repo release tag. */
-    protected $version = '2.5.0';
+    protected $version = '2.5.1';
+
+    /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
+    const IMPORT_MAX_CHARS = 51200;
+
+    /** PASS-02: PanelDNS's sub-client password rule (SubClientController::store, min:12 max:255). */
+    const PASSWORD_MIN = 12;
+    const PASSWORD_MAX = 255;
+
 
     /**
      * Server fields shown in Settings → Apps when configuring the server.
@@ -79,7 +91,7 @@ class paneldns extends HostingModule
 
     protected $serverFieldsDescription = [
         'hostname' => 'PanelDNS Base URL (e.g. https://my.paneldns.io)',
-        'hash'     => 'Reseller API Key (Sanctum Bearer token from PanelDNS dashboard → API Tokens)',
+        'hash'     => 'Reseller API Key (PanelDNS dashboard → API Tokens; scopes sub_clients, zones and records, read + write)',
         'ssl'      => 'Verify TLS Certificate (recommended: ON)',
     ];
 
@@ -96,7 +108,10 @@ class paneldns extends HostingModule
      * option7  — NS4 Hostname override
      * option8  — SOA Email (shown in welcome email)
      * option9  — Auto-Create Zone on Domain Order (yes/no)
-     * option10 — Auto-Delete Zone on Domain Expiry (yes/no)
+     * option10 — Auto-Delete Zone on Domain Expiry (yes/no): on terminateDomain(), delete
+     *            the zone named after the service's domain. Service Terminate deletes the
+     *            sub-client, and PanelDNS 3.106.1+ deletes its zones then regardless
+     *            (except Panel Sync zones, which go back to the org).
      * option11 — Termination Grace Period (days; 0 = delete immediately)
      */
     protected $options = [
@@ -309,10 +324,9 @@ class paneldns extends HostingModule
         $legalResp    = $this->api->getResellerLegalVersion();
         $legalVersion = ($legalResp['ok'] ?? false) ? (string) ($legalResp['data']['version'] ?? '') : '';
 
-        // PASS-01: use the HostBill-provided service password if available (mirrors
-        // $params['password'] in the WHMCS module); otherwise generate a random one.
-        $servicePassword = trim((string) ($this->account_details['password'] ?? ''));
-        $password        = $servicePassword !== '' ? $servicePassword : bin2hex(random_bytes(12));
+        // PASS-01 / PASS-02: send the HostBill service password when PanelDNS will take it;
+        // otherwise a random one. See subClientPassword().
+        [$password, $generated] = self::subClientPassword((string) ($this->account_details['password'] ?? ''));
 
         $clientEmail = trim((string) ($this->client_data['email'] ?? ''));
 
@@ -351,6 +365,16 @@ class paneldns extends HostingModule
 
         // Persist sub-client ID in per-account details so all future hooks can find it.
         $this->details['option1']['value'] = (string) $newId;
+
+        // PASS-02: the HostBill password was not usable, so the customer's PanelDNS
+        // password is one nobody knows. They get in by single sign-on (the client-area
+        // buttons and the welcome email link) or Forgot password on the portal.
+        if ($generated) {
+            $this->addInfo('PanelDNS: the service password is not between ' . self::PASSWORD_MIN . ' and '
+                . self::PASSWORD_MAX . ' characters, which PanelDNS requires, so the sub-client got a random '
+                . 'password instead. The password HostBill shows will not work on the PanelDNS portal; the '
+                . 'customer signs in from the client area (single sign-on) or uses Forgot password.');
+        }
 
         // NS-NOTES-01: surface assigned nameservers to admin via addInfo() so
         // support staff can tell the client where to point their domain without
@@ -1229,8 +1253,9 @@ class paneldns extends HostingModule
     private function renderZonesList(): string
     {
         $id    = $this->subClientId();
-        $resp  = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 100]);
-        $zones = $resp['ok'] ? ($resp['data'] ?? []) : [];
+        // PAGE-01: zones page at a fixed 50 (per_page is ignored); read every page.
+        $resp  = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $id]);
+        $zones = $resp['ok'] ? $resp['data'] : [];
         $csrf  = $this->csrfToken();
         $out   = $this->flashHtml();
 
@@ -1304,8 +1329,9 @@ class paneldns extends HostingModule
             return $this->renderZonesList();
         }
 
-        $records = $this->api->get("/api/v1/zones/{$zoneId}/records", ['per_page' => 200]);
-        $recs    = $records['ok'] ? ($records['data'] ?? []) : [];
+        // PAGE-01: records honour per_page (1-500); read every page, not the first 200.
+        $records = $this->api->getAllPages("/api/v1/zones/{$zoneId}/records", ['per_page' => 500]);
+        $recs    = $records['ok'] ? $records['data'] : [];
         $dnssec  = $this->fetchDnssecStatus($zoneId);
         $ns      = $this->cachedNameservers();
         $csrf    = $this->csrfToken();
@@ -1433,8 +1459,9 @@ class paneldns extends HostingModule
     {
         $csrf     = $this->csrfToken();
         $id       = $this->subClientId();
-        $zonesRsp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id, 'per_page' => 100]);
-        $zones    = $zonesRsp['ok'] ? ($zonesRsp['data'] ?? []) : [];
+        // PAGE-01: every page, so a zone after the 50th can be picked.
+        $zonesRsp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $id]);
+        $zones    = $zonesRsp['ok'] ? $zonesRsp['data'] : [];
         $out      = $this->flashHtml();
 
         $out .= '<div style="max-width:640px;">'
@@ -1456,10 +1483,11 @@ class paneldns extends HostingModule
         $out .=     '</select></div>'
             . '<div class="form-group">'
             .     '<label>BIND Zone Data</label>'
-            .     '<textarea name="bind" class="form-control" rows="12" '
+            .     '<textarea name="bind" class="form-control" rows="12" maxlength="' . self::IMPORT_MAX_CHARS . '" '
             .         'placeholder="; paste BIND-format zone text here" required '
             .         'style="font-family:monospace;font-size:12px;"></textarea>'
-            .     '<small class="text-muted">Maximum 512 KB. Import adds new records; does not remove existing ones.</small>'
+            .     '<small class="text-muted">Maximum 51,200 characters. Depending on the zone\'s DNS server, '
+            .         'records that are not in the file may be replaced, so include every record you want to keep.</small>'
             . '</div>'
             . '<button type="submit" class="btn btn-primary">Import</button>'
             . '</form></div>';
@@ -1563,18 +1591,24 @@ class paneldns extends HostingModule
         // SEC-H9: ownership check BEFORE size cap — prevents large payload allocation for non-owned zones.
         if (!$this->fetchOwnZone($zoneId)) { $this->flash('error', 'Zone not found.'); return $this->renderZoneImport(); }
         if (trim($bindText) === '') { $this->flash('error', 'Paste BIND-format zone text.'); return $this->renderZoneImport(); }
-        // SEC-M03: cap import payload to prevent memory-exhaustion DoS.
-        if (strlen($bindText) > 512 * 1024) { $this->flash('error', 'Import data too large (max 512 KB).'); return $this->renderZoneImport(); }
+        // SEC-M03 / IMPORT-API-01: PanelDNS accepts at most IMPORT_MAX_CHARS characters
+        // (`zone_file` max:51200, counted in characters), so refuse a longer file here.
+        if (mb_strlen($bindText, 'UTF-8') > self::IMPORT_MAX_CHARS) {
+            $this->flash('error', 'Zone file too large (max 51,200 characters).');
+            return $this->renderZoneImport();
+        }
 
-        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['bind' => $bindText]);
+        // IMPORT-API-01: the field is `zone_file`. The module sent `bind`, which PanelDNS
+        // does not read, so every import failed validation (422).
+        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['zone_file' => $bindText]);
         if (!$resp['ok']) {
             $this->flash('error', 'Import failed: ' . $this->apiError($resp));
             return $this->renderZoneImport();
         }
 
-        $count = $resp['data']['imported'] ?? '?';
+        // IMPORT-API-01: the reply is `data: null`; there is no imported-record count.
         $this->rotateCsrf();
-        $this->flash('success', "Imported {$count} records into the zone.");
+        $this->flash('success', 'Zone file imported.');
         // Redirect to the records page for the just-imported zone, matching WHMCS behaviour
         // (EmbeddedDnsManager::doZoneImport() calls redirectTo('records', "&zone={$zoneId}")).
         $_GET['zone'] = $zoneId;
@@ -1596,7 +1630,13 @@ class paneldns extends HostingModule
         }
 
         $this->rotateCsrf();
-        $this->flash('success', 'Zone deleted.');
+        if (!empty($resp['warning'])) {
+            // DELETE-WARN-01: deleted in PanelDNS, but its DNS server refused; PanelDNS
+            // retries nightly and says so in `warning`. Show it rather than "Zone deleted."
+            $this->flash('warning', 'Zone deleted in PanelDNS, with a warning: ' . (string) $resp['warning']);
+        } else {
+            $this->flash('success', 'Zone deleted.');
+        }
         return $this->renderZonesList();
     }
 
@@ -2032,9 +2072,12 @@ class paneldns extends HostingModule
      * LIST-ACCOUNTS-01: fetch all sub-clients from PanelDNS for import/discovery.
      * HostBill calls this for account listing / import from a live server.
      *
-     * Paginates GET /api/v1/sub-clients?page=N&per_page=100 up to 50 pages
-     * (5,000 sub-clients maximum per call). Returns an array in HostBill's
-     * expected format: each row has username, domain, plan, status.
+     * PAGE-01: pages GET /api/v1/sub-clients by the API's own `meta` (page, per_page,
+     * total) through PanelDnsApiHb::getAllPages(), up to 100 pages (5,000 sub-clients).
+     * It used to send per_page=100 and stop on a page shorter than 100 rows; the server
+     * pages at a fixed 50 and ignores per_page, so only the first 50 were ever listed.
+     * Returns an array in HostBill's expected format: each row has username, domain,
+     * plan, status.
      *
      * Mirrors ListAccounts() in the WHMCS provisioning module.
      *
@@ -2052,42 +2095,34 @@ class paneldns extends HostingModule
             return [];
         }
 
+        try {
+            $resp = $this->api->getAllPages('/api/v1/sub-clients');
+        } catch (\Throwable $e) {
+            error_log('[paneldns-hostbill] getAccounts: API exception: ' . get_class($e));
+            return [];
+        }
+
+        // As before, a failure part-way returns the rows read so far.
+        if (!$resp['ok']) {
+            error_log('[paneldns-hostbill] getAccounts: listing stopped early: ' . ($resp['error'] ?? 'API error'));
+        }
+        if ($resp['truncated']) {
+            error_log('[paneldns-hostbill] getAccounts: more than ' . PanelDnsApiHb::MAX_PAGES . ' pages; the rest were not listed.');
+        }
+
         $accounts = [];
-        $page     = 1;
-        $maxPages = 50;
-
-        do {
-            try {
-                $resp = $this->api->get('/api/v1/sub-clients', [
-                    'page'     => $page,
-                    'per_page' => 100,
-                ]);
-            } catch (\Throwable $e) {
-                error_log('[paneldns-hostbill] getAccounts: API exception on page ' . $page . ': ' . get_class($e));
-                break;
-            }
-
-            if (!$resp['ok'] || empty($resp['data'])) {
-                break;
-            }
-
-            foreach ($resp['data'] as $sc) {
-                $accounts[] = [
-                    // HostBill uses 'username' as the unique identifier column.
-                    'username' => (string) ($sc['email'] ?? ''),
-                    // 'domain' is used as the display name / label in HostBill.
-                    'domain'   => (string) ($sc['name'] ?? ''),
-                    // 'plan' maps to the zone limit so admins can see the quota tier.
-                    'plan'     => (string) ($sc['zone_limit'] ?? ''),
-                    // 'status' maps to active/suspended directly.
-                    'status'   => (string) ($sc['status'] ?? 'active'),
-                ];
-            }
-
-            // Stop if there are fewer results than a full page — no next page.
-            $hasMore = count($resp['data']) >= 100;
-            $page++;
-        } while ($hasMore && $page <= $maxPages);
+        foreach ($resp['data'] as $sc) {
+            $accounts[] = [
+                // HostBill uses 'username' as the unique identifier column.
+                'username' => (string) ($sc['email'] ?? ''),
+                // 'domain' is used as the display name / label in HostBill.
+                'domain'   => (string) ($sc['name'] ?? ''),
+                // 'plan' maps to the zone limit so admins can see the quota tier.
+                'plan'     => (string) ($sc['zone_limit'] ?? ''),
+                // 'status' maps to active/suspended directly.
+                'status'   => (string) ($sc['status'] ?? 'active'),
+            ];
+        }
 
         return $accounts;
     }
@@ -2195,6 +2230,30 @@ class paneldns extends HostingModule
      *     sub-client email is unique within the reseller's org)
      * A 422 for a malformed email is NOT a conflict and is reported as a plain failure.
      */
+    /**
+     * PASS-01 / PASS-02: the password to create a sub-client with.
+     *
+     * PanelDNS refuses a sub-client password shorter than 12 or longer than 255
+     * characters (422, SubClientController::store), and HostBill's default generated
+     * service passwords are often shorter, so Create failed for them. A password PanelDNS
+     * would refuse is replaced with a random 32-character one; the second element says
+     * so, and the caller tells the admin. The client is not locked out: SSO (ssoLogin(),
+     * the client-area buttons, the welcome email) never needs the password.
+     *
+     * @return array{0: string, 1: bool} [password, generated]
+     */
+    private static function subClientPassword(string $servicePassword): array
+    {
+        $servicePassword = trim($servicePassword);
+        $length          = mb_strlen($servicePassword, 'UTF-8');
+        if ($length >= self::PASSWORD_MIN && $length <= self::PASSWORD_MAX) {
+            return [$servicePassword, false];
+        }
+
+        // An empty service password is the old "generate one" case: nothing to tell.
+        return [bin2hex(random_bytes(16)), $servicePassword !== ''];
+    }
+
     private static function isEmailConflict(array $resp): bool
     {
         $status = (int) ($resp['status'] ?? 0);
@@ -2299,7 +2358,8 @@ class paneldns extends HostingModule
     /**
      * Resolve the nameserver list for this product/service.
      * Prefers per-product NS overrides (option4-7); falls back to the org's
-     * configured nameservers from /api/v1/org/nameservers. Mirrors
+     * nameservers from /api/v1/org/nameservers: `effective` (NS-EFFECTIVE-01,
+     * PanelDNS 3.152.0+), else `nameservers` on an older server. Mirrors
      * PanelDnsResellerService::resolveNameservers() in the WHMCS module.
      *
      * @return string[]
@@ -2316,11 +2376,10 @@ class paneldns extends HostingModule
         if (!empty($overrides)) return $overrides;
 
         if (!$this->api) return [];
+        // NS-EFFECTIVE-01: `nameservers` is the configured white-label set, verified or
+        // not; `effective` is what the org's new zones get.
         $ns = $this->api->nameservers();
-        if ($ns['ok'] && !empty($ns['data']['nameservers'])) {
-            return (array) $ns['data']['nameservers'];
-        }
-        return [];
+        return $ns['ok'] ? PanelDnsApiHb::nameserversFrom($ns['data']) : [];
     }
 
     /**
@@ -2544,7 +2603,7 @@ class paneldns extends HostingModule
     {
         $f = $this->popFlash();
         if (!$f) return '';
-        $cls = $f['type'] === 'success' ? 'alert-success' : 'alert-danger';
+        $cls = ['success' => 'alert-success', 'warning' => 'alert-warning'][$f['type'] ?? ''] ?? 'alert-danger';
         return '<div class="alert ' . $cls . '" style="margin-bottom:12px;">'
             . $this->h((string) ($f['msg'] ?? ''))
             . '</div>';
@@ -2609,7 +2668,8 @@ class paneldns extends HostingModule
             . ($orgSlug   ? "Organisation slug: {$orgSlug}\n\n" : '')
             . (!empty($ns) ? "Your nameservers:\n" . implode("\n", $ns) . "\n\n" : '')
             . ($soaEmail   ? "SOA Contact Email:\n{$soaEmail}\n\n" : '')
-            . "To log in again later, use your portal URL directly.\n\nThank you.";
+            . "To log in again later, use the PanelDNS button in your client area, or your portal URL "
+            . "directly (use Forgot password there if you have no PanelDNS password).\n\nThank you.";
 
         if (class_exists('Emails')) {
             // HostBill Emails component — preferred.
