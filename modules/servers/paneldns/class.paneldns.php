@@ -1292,7 +1292,8 @@ class paneldns extends HostingModule
                 .     '<a href="' . $this->h($recordsUrl) . '" class="btn btn-xs btn-primary">Manage</a> '
                 .     '<a href="' . $this->h($exportUrl)  . '" class="btn btn-xs btn-default">Export</a> '
                 .     '<form method="POST" action="" style="display:inline;" '
-                .         'onsubmit="return confirm(\'Delete zone ' . addslashes($this->h($name)) . '? This cannot be undone.\')">'
+                // JS-ESC-01: a JS string literal (jsString()), then HTML-escaped for the attribute.
+                .         'onsubmit="return confirm(' . $this->h(self::jsString('Delete zone ' . $name . '? This cannot be undone.')) . ')">'
                 .         '<input type="hidden" name="pdns_action" value="do-zone-delete">'
                 .         '<input type="hidden" name="zone_id" value="' . $this->h($zid) . '">'
                 .         '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
@@ -2719,6 +2720,25 @@ class paneldns extends HostingModule
     private function h(mixed $v): string
     {
         return htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+    }
+
+    /**
+     * JS-ESC-01 (v2.5.2): a value as a JavaScript string literal, quotes included.
+     *
+     * The JSON_HEX_* flags turn < > ' " & into \u escapes, so the literal can close neither
+     * a string, an attribute nor a <script>. Inside an HTML attribute, pass the result
+     * through h() as well: the browser decodes the attribute before JavaScript sees it.
+     * The zone-delete confirm used addslashes(h($name)): HTML escaping inside a JS string
+     * (the browser decodes &#039; back to a bare ' before the JS runs), safe only while the
+     * zone-name regex keeps quotes out of zone names.
+     *
+     * @internal public for the stub test.
+     */
+    public static function jsString(string $v): string
+    {
+        $json = json_encode($v, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP
+            | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        return $json === false ? '""' : $json;
     }
 
     // ── SSRF guard ────────────────────────────────────────────────────────────
