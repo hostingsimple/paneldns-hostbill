@@ -5,7 +5,8 @@
  *
  * v2.5.2 — generic client errors on 0/5xx (ERR-LEAK-01); JS-string delete confirm;
  *           exact ?name= auto-delete lookup; cache keys by server; first-page admin
- *           zone list; welcome email sent without the link when SSO fails.
+ *           zone list; welcome email sent without the link when SSO fails; a refused
+ *           zone name shows "This zone name is unavailable." (ZONE-OWN-03).
  * v2.5.1 — API parity with PanelDNS 3.152.0: zone import sends zone_file (51,200-char
  *           cap); every list pages by the API's meta; short service passwords replaced;
  *           effective nameservers; zone-delete warnings shown.
@@ -1536,13 +1537,55 @@ class paneldns extends HostingModule
         ]);
 
         if (!$resp['ok']) {
-            $this->flash('error', 'Failed to create zone: ' . $this->apiError($resp));
+            $this->flash('error', $this->zoneCreateError($resp, $name));
             return $this->renderZoneCreate();
         }
 
         $this->rotateCsrf();
         $this->flash('success', 'Zone ' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . ' created.');
         return $this->renderZonesList();
+    }
+
+    /** ZONE-OWN-03: what a client sees when PanelDNS refuses a zone name as taken. */
+    const MSG_UNAVAILABLE = 'This zone name is unavailable.';
+
+    /**
+     * ZONE-OWN-03 (v2.5.2, as paneldns-reseller-whmcs 1.9.5): the client-facing line for a
+     * failed create. A 409 ("Zone already exists.", which can be another customer's zone in
+     * the same org) or a 422 about the name being taken shows only MSG_UNAVAILABLE, so the
+     * client learns nothing about who holds the name; the PanelDNS detail goes to the
+     * error log. Everything else (zone limit, plan restrictions, 5xx via ERR-LEAK-01) is
+     * shown as before.
+     */
+    private function zoneCreateError(array $resp, string $name): string
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        if ($status === 409 || ($status === 422 && self::isNameConflict($resp))) {
+            error_log('[paneldns-hostbill] zone create refused for service #' . $this->serviceId()
+                . ' (' . $name . '): PanelDNS HTTP ' . $status . ': ' . substr((string) ($resp['error'] ?? '(no message)'), 0, 256));
+            return self::MSG_UNAVAILABLE;
+        }
+        return 'Failed to create zone: ' . $this->apiError($resp);
+    }
+
+    /**
+     * A 422 that refuses the name because it is taken or overlaps another zone: a
+     * validation error on `name`, or wording such as "already exists" or "unavailable".
+     * Same test as paneldns-reseller-whmcs's EmbeddedDnsManager::isNameConflict(). The
+     * name's format is checked before the request, so a `name` validation error here is a
+     * conflict, not a typo.
+     *
+     * @internal public for the stub test.
+     */
+    public static function isNameConflict(array $resp): bool
+    {
+        if (is_array($resp['errors'] ?? null) && array_key_exists('name', $resp['errors'])) {
+            return true;
+        }
+        return (bool) preg_match(
+            '/already\s+exist|unavailable|not\s+available|overlap|conflict|in\s+use|already\s+been\s+taken|duplicate/i',
+            (string) ($resp['error'] ?? '')
+        );
     }
 
     /**

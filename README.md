@@ -261,6 +261,8 @@ the embedded DNS manager in `paneldns-reseller-whmcs`.
 - Zone name input with client-side and server-side validation:
   - ≤253 characters, no consecutive dots, `^[a-zA-Z0-9]([a-zA-Z0-9_\-]|\.[a-zA-Z0-9])*$` format.
 - **Quota pre-flight** (QUOTA-01): checks zones_used < zones_limit before calling the API.
+- A name PanelDNS refuses as taken (409, or a 422 about the name) shows only "This zone name is
+  unavailable." (ZONE-OWN-03); the detail goes to the server error log.
 
 ### Zone Import
 

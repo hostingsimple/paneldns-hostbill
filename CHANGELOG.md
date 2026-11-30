@@ -37,6 +37,12 @@ API source.
   50), and "… and more" appeared whenever 20 or more came back. It now shows the first page
   and "… and N more" from `meta.total`. The client overview's zone-health widget dropped the
   same ignored parameter.
+- **A refused zone name showed PanelDNS's wording (ZONE-OWN-03).** A 409 ("Zone already
+  exists.", which can be another customer's zone in the same org) or a 422 about the name
+  being taken or overlapping now shows only "This zone name is unavailable.", as
+  paneldns-reseller-whmcs does since 1.9.5; the detail goes to the error log. Other
+  refusals (zone limit, plan restrictions) are shown as before, and 5xx goes through
+  ERR-LEAK-01.
 - **No welcome email at all when the SSO link could not be minted (WELCOME-NOLINK-01).** The
   email is now sent without the link: it gives the portal URL and says to sign in from the
   client area or use Forgot password, and the mint failure goes to the error log. **Resend
@@ -45,13 +51,14 @@ API source.
 
 ### Tested
 
-The standalone stub script from 2.5.1, extended (not committed): **73 passed** (the 30 from
-2.5.1, kept passing, plus 43 new). It covers `clientError()` on 0/5xx/4xx with the error-log
+The standalone stub script from 2.5.1, extended (not committed): **80 passed** (the 30 from
+2.5.1, kept passing, plus 50 new). It covers `clientError()` on 0/5xx/4xx with the error-log
 check, the zones, records and import pages hiding 5xx detail, the delete confirm parsed back
 out of the rendered HTML with a zone name holding `'`, `"`, `</script>` and `&`, the overview
 and admin panel requests, the auto-delete lookup (exact name, error, empty, another
-sub-client's zone), both caches across two servers and two products, and the welcome email
-and resend with and without a link. `php -l` on every changed file. Not run on a live
+sub-client's zone), both caches across two servers and two products, the welcome email
+and resend with and without a link, and zone create's 409, name-conflict 422, zone-limit
+422 and 502 replies. `php -l` on every changed file. Not run on a live
 HostBill install.
 
 ---
