@@ -26,8 +26,9 @@
  *   - Client SSO             → POST /api/v1/sub-clients/{id}/sso-token → 302 redirect
  *
  * Authentication: a per-user Sanctum Bearer token issued by the reseller's
- * PanelDNS dashboard (Dashboard → API Tokens). Scopes required:
- * sub_clients:write, sub_clients:read.
+ * PanelDNS dashboard (Dashboard → API Tokens), of the form `<id>|pdns_…`. Scopes
+ * required: sub_clients:read/write, zones:read/write, records:read/write (the
+ * embedded DNS manager and the domain zone hooks call /zones and /records).
  *
  * HostBill conventions:
  *   - Class name MUST match the file name (without class. prefix and .php).
@@ -87,7 +88,7 @@ class paneldns extends HostingModule
 
     protected $serverFieldsDescription = [
         'hostname' => 'PanelDNS Base URL (e.g. https://my.paneldns.io)',
-        'hash'     => 'Reseller API Key (Sanctum Bearer token from PanelDNS dashboard → API Tokens)',
+        'hash'     => 'Reseller API Key (PanelDNS dashboard → API Tokens; scopes sub_clients, zones and records, read + write)',
         'ssl'      => 'Verify TLS Certificate (recommended: ON)',
     ];
 
@@ -104,7 +105,10 @@ class paneldns extends HostingModule
      * option7  — NS4 Hostname override
      * option8  — SOA Email (shown in welcome email)
      * option9  — Auto-Create Zone on Domain Order (yes/no)
-     * option10 — Auto-Delete Zone on Domain Expiry (yes/no)
+     * option10 — Auto-Delete Zone on Domain Expiry (yes/no): on terminateDomain(), delete
+     *            the zone named after the service's domain. Service Terminate deletes the
+     *            sub-client, and PanelDNS 3.106.1+ deletes its zones then regardless
+     *            (except Panel Sync zones, which go back to the org).
      * option11 — Termination Grace Period (days; 0 = delete immediately)
      */
     protected $options = [
