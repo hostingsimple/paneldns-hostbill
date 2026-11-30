@@ -1623,7 +1623,13 @@ class paneldns extends HostingModule
         }
 
         $this->rotateCsrf();
-        $this->flash('success', 'Zone deleted.');
+        if (!empty($resp['warning'])) {
+            // DELETE-WARN-01: deleted in PanelDNS, but its DNS server refused; PanelDNS
+            // retries nightly and says so in `warning`. Show it rather than "Zone deleted."
+            $this->flash('warning', 'Zone deleted in PanelDNS, with a warning: ' . (string) $resp['warning']);
+        } else {
+            $this->flash('success', 'Zone deleted.');
+        }
         return $this->renderZonesList();
     }
 
@@ -2590,7 +2596,7 @@ class paneldns extends HostingModule
     {
         $f = $this->popFlash();
         if (!$f) return '';
-        $cls = $f['type'] === 'success' ? 'alert-success' : 'alert-danger';
+        $cls = ['success' => 'alert-success', 'warning' => 'alert-warning'][$f['type'] ?? ''] ?? 'alert-danger';
         return '<div class="alert ' . $cls . '" style="margin-bottom:12px;">'
             . $this->h((string) ($f['msg'] ?? ''))
             . '</div>';
