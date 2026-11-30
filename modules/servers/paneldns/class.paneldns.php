@@ -2345,7 +2345,8 @@ class paneldns extends HostingModule
     /**
      * Resolve the nameserver list for this product/service.
      * Prefers per-product NS overrides (option4-7); falls back to the org's
-     * configured nameservers from /api/v1/org/nameservers. Mirrors
+     * nameservers from /api/v1/org/nameservers: `effective` (NS-EFFECTIVE-01,
+     * PanelDNS 3.152.0+), else `nameservers` on an older server. Mirrors
      * PanelDnsResellerService::resolveNameservers() in the WHMCS module.
      *
      * @return string[]
@@ -2362,11 +2363,10 @@ class paneldns extends HostingModule
         if (!empty($overrides)) return $overrides;
 
         if (!$this->api) return [];
+        // NS-EFFECTIVE-01: `nameservers` is the configured white-label set, verified or
+        // not; `effective` is what the org's new zones get.
         $ns = $this->api->nameservers();
-        if ($ns['ok'] && !empty($ns['data']['nameservers'])) {
-            return (array) $ns['data']['nameservers'];
-        }
-        return [];
+        return $ns['ok'] ? PanelDnsApiHb::nameserversFrom($ns['data']) : [];
     }
 
     /**
