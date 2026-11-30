@@ -264,8 +264,88 @@ class PanelDnsApiHb
             'error'    => $ok ? null : ($decoded['error'] ?? "HTTP {$status}"),
             'reason'   => (!$ok && is_array($decoded) && is_string($decoded['reason'] ?? null)) ? $decoded['reason'] : null,
             'errors'   => (!$ok && is_array($decoded) && is_array($decoded['errors'] ?? null)) ? $decoded['errors'] : null,
+            // DELETE-WARN-01: a 200 zone delete can carry a `warning` (the DNS server refused).
+            'warning'  => ($ok && is_string($decoded['warning'] ?? null)) ? $decoded['warning'] : null,
+            // PAGE-01: list endpoints carry {page, per_page, total}; getAllPages() follows it.
+            'meta'     => (is_array($decoded) && is_array($decoded['meta'] ?? null)) ? $decoded['meta'] : null,
             'raw_body' => $raw,
         ];
+    }
+
+    /** PAGE-01: hard stop for getAllPages(), so a bad `meta` can never loop for ever. */
+    const MAX_PAGES = 100;
+
+    /**
+     * PAGE-01: fetch every page of a list endpoint.
+     *
+     * `/api/v1/zones` and `/api/v1/sub-clients` page at a fixed 50 and ignore `per_page`;
+     * `/zones/{id}/records` honours `per_page` 1-500. Stops when `page * meta.per_page`
+     * reaches `meta.total`, on an empty page, on a body without `meta` (one page), or at
+     * $maxPages, in which case `truncated` is true.
+     *
+     * @return array{ok: bool, data: array<int, array>, error: ?string, status: int, truncated: bool}
+     */
+    public function getAllPages(string $path, array $query = [], int $maxPages = self::MAX_PAGES): array
+    {
+        $items    = [];
+        $maxPages = max(1, $maxPages);
+
+        for ($page = 1; $page <= $maxPages; $page++) {
+            $resp = $this->get($path, $query + ['page' => $page]);
+            if (!$resp['ok']) {
+                return ['ok' => false, 'data' => $items, 'error' => $resp['error'] ?? null,
+                        'status' => (int) ($resp['status'] ?? 0), 'truncated' => false];
+            }
+
+            // A page of rows is a JSON array; an object body is not.
+            $data = $resp['data'];
+            $rows = (is_array($data) && array_keys($data) === array_keys(array_values($data))) ? $data : [];
+            foreach ($rows as $row) {
+                if (is_array($row)) {
+                    $items[] = $row;
+                }
+            }
+
+            $meta    = is_array($resp['meta'] ?? null) ? $resp['meta'] : null;
+            $total   = (int) ($meta['total'] ?? 0);
+            $perPage = (int) ($meta['per_page'] ?? 0);
+            if ($meta === null || $rows === [] || $perPage <= 0 || $page * $perPage >= $total) {
+                return ['ok' => true, 'data' => $items, 'error' => null,
+                        'status' => (int) $resp['status'], 'truncated' => false];
+            }
+        }
+
+        return ['ok' => true, 'data' => $items, 'error' => null, 'status' => 200, 'truncated' => true];
+    }
+
+    /**
+     * NS-EFFECTIVE-01: the nameservers to show a customer, from a
+     * GET /api/v1/org/nameservers `data` body.
+     *
+     * PanelDNS 3.152.0+ sends `effective`: the org's verified white-label names, else its
+     * server group's, else the platform defaults. `nameservers` is the configured
+     * white-label set, verified or not. A server without `effective` is older, and then
+     * `nameservers` is all there is.
+     *
+     * @return string[]
+     */
+    public static function nameserversFrom($data): array
+    {
+        if (!is_array($data)) {
+            return [];
+        }
+        $list = array_key_exists('effective', $data) ? $data['effective'] : ($data['nameservers'] ?? []);
+        if (!is_array($list)) {
+            return [];
+        }
+        $out = [];
+        foreach ($list as $ns) {
+            $ns = is_scalar($ns) ? trim((string) $ns) : '';
+            if ($ns !== '') {
+                $out[] = $ns;
+            }
+        }
+        return array_values(array_unique($out));
     }
 
     private function logCall(
