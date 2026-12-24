@@ -126,7 +126,8 @@ class PanelDnsLicenceCheckHb
             $sub === 'cancelled' => 'New provisioning is disabled. Existing customers keep working.',
             $sub === 'past_due'  => 'The 7-day grace period after a past-due subscription has expired. Provisioning is paused.',
             $sub === 'free'      => 'The paneldns-hostbill module requires an active PanelDNS subscription.',
-            $sub === 'unknown'   => 'The PanelDNS server could not be reached. Check the App hostname and API key in Settings -> Apps.',
+            // LICENCE-DIAG-01: the real cause: refused, or not reached.
+            $sub === 'unknown'   => ($result['reason'] ?? '') . ' Test Connection on the App says more.',
             default              => $result['reason'] ?? '',
         };
 
