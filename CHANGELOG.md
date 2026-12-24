@@ -1,5 +1,125 @@
 # Changelog
 
+## v2.6.0 — 2026-12-25
+
+**Read "Upgrading" before you install this version: the fields on each service moved.**
+
+HostBill's developer guide is not public. This version uses only what HostBill's public pages
+and samples show. The pages, buttons and jobs listed under "Not confirmed in HostBill" are
+built and tested on their own, but nobody has seen them inside a HostBill yet.
+
+### Upgrading
+
+1. **Back up your HostBill database.**
+2. **Write down the PanelDNS fields of your services.** Their places changed, because HostBill's
+   own samples use the first three for user name, password and domain (FIELDS-01):
+
+   | Field | Up to 2.5.3 | From 2.6.0 |
+   |---|---|---|
+   | 1 | PanelDNS Sub-client ID | User name |
+   | 2 | Deletion date | Password |
+   | 3 | Zone Limit Override | Domain |
+   | 4 | Max Records Per Zone Override | The same |
+   | 5 | | PanelDNS Sub-client ID |
+   | 6 | | Deletion Date |
+   | 7 | | Zone Limit Override |
+
+3. **Copy the new files over the old ones.**
+4. **Move the fields on every service:** the old field 1 to "PanelDNS Sub-client ID", the old
+   field 2 to "Deletion Date" and the old field 3 to "Zone Limit Override". Then put the user
+   name, password and domain back in fields 1 to 3, or leave them empty. If your HostBill shows
+   a **Move Old Fields** button, it does this for one service; check the result. Until a service
+   is moved, Create, Suspend, Unsuspend, Terminate and package changes stop with a message and
+   change nothing.
+5. **Check the App.** The address must be `https://` with a certificate that is valid. The
+   setting to switch the certificate check off is gone. Press **Test Connection** and read what
+   it says about the token.
+6. **Check your products.**
+   - A Zone Limit or Max Records that is empty or not a number now means the default (5 and
+     100). Enter `0` for "no own limit".
+   - **Allow Domains Not in the Client's Account** is off. HostBill's public pages do not show
+     how a module reads a client's domains, so for now customers can add a domain, and the domain
+     of a new order is added, only when you switch it on. With it on, a customer can add any name
+     that is still free in PanelDNS.
+
+### Added
+
+- **Setup check (SETUP-CHECK-01).** Test Connection says which permission of the API token is
+  missing and what stops working without it, when the token expires, whether it is limited to
+  selected domains, and whether PanelDNS has a default DNS server. An older PanelDNS that cannot
+  answer this is still accepted.
+- **Sell more domains and records (ORDER-OPTIONS-01).** Add a dropdown or radio field to the
+  product's order form with the variable name `paneldns_zones` or `paneldns_records`. Its option
+  values are the limits; `unlimited` removes the limit. Any other value, and any field a customer
+  can type in, uses the product's limit. A staff override on the service always wins.
+- **Records for new domains (DEFAULT-RECORDS-01).** A product setting: `name type value`,
+  separated by `|`, for example `@ A 203.0.113.10|www CNAME @|@ MX 10 mail.@`. Up to 20.
+- **DNS server per product (ZONE-SERVER-01).**
+- **Customers pick from their own active domains (PICK-DOMAIN-01, DOMAIN-OWN-01).** The name is
+  checked again when the form is sent. See step 6 above for what still has to be connected.
+- **Your own service name and welcome email (BRAND-01, WELCOME-01).** Three product settings.
+- `ci.yml`: tests on PHP 8.1 to 8.5 and a check of the release ZIP, for every pull request and
+  before every release.
+
+### Changed
+
+- **Customer pages never name PanelDNS**, and API messages are put into the customer's words.
+  The original goes to the server's error log. The exported zone file has no PanelDNS comment.
+- **Terminate deletes only when it is sure (DELETE-SAFE-01).** Deleting an account deletes its
+  domains. The module first checks in HostBill's `hb_accounts` table that no other live service
+  uses the account. If one does, the account is left alone. If it cannot check, it suspends the
+  account and tells you to delete it in PanelDNS. The delayed deletion reads the service again
+  just before each deletion, and keeps the account when anything cannot be confirmed.
+- **Bulk Sync reads the right table and guesses nothing (DB-01, BULK-LIMITS-01).** It lists the
+  services without an account and what to do for each. HostBill's public pages do not show how a
+  module saves another service's fields, so it asks you to run Create on them.
+- **A domain is removed only when the client's domains can be read** and it is not an active one of
+  them. Until then "Auto-Delete Zone on Domain Expiry" removes nothing.
+- **Staff messages say why** PanelDNS refused, instead of pointing to a log.
+- **The welcome email has no login link.** The link worked for 60 seconds only. A failure to
+  send is now reported and never undoes Create.
+- **A client's language is not sent any more**: PanelDNS ignored it.
+- The API client speaks HTTPS only, always checks the certificate, connects only to a public
+  address it has checked, and waits when PanelDNS asks it to.
+
+### Fixed
+
+- `connect()` reads the address as `hostname` or `host`, and takes any parameter type
+  (CONNECT-01).
+- Create on a service whose account was deleted sets up a new account, and Create on an existing
+  one applies the current limits (RETURN-01). Create and Unsuspend clear the deletion date.
+  Terminate succeeds when the account is already gone.
+- A domain that PanelDNS put on no DNS server was shown as added. It now says it is not live yet,
+  and staff are told what to set.
+- Each domain shows its own nameservers (ZONE-NS-01).
+- The record count for all domains was compared with the limit per domain (RECORDS-LIMIT-01).
+- Locked records had Edit and Delete buttons, and editing a record type the form does not know
+  could turn it into an A record (RECORD-LOCK-01).
+- Switching DNSSEC off said "disabled" while it was still on. It now asks to remove the DS record
+  first and says when it is waiting for the registrar (DNSSEC-OFF-01).
+- A change that waits for approval was shown as done (APPROVAL-01).
+- A refused form lost what was typed, the edit form stayed open after saving, and changing an MX
+  record to another type kept its priority (FORM-KEEP-01, PRIORITY-CLEAR-01).
+- An expired form showed a bare error page (FORM-EXPIRED-01).
+- Suspended customers saw edit buttons. They now see their DNS without them, and every change is
+  refused (SUSPEND-01).
+- The licence message said PanelDNS could not be reached when it had refused.
+
+### Not confirmed in HostBill
+
+These work when they are called. Whether HostBill calls them, or shows them, has to be checked
+with its developer guide or a real installation:
+
+- the customer's DNS manager (`clientArea()`), its sign-in button (`ssoLogin()`) and the usage
+  figures (`getUsage()`);
+- the staff buttons (Resend Welcome Email, Resync Status, Bulk Sync, Process Grace Expiry, Move
+  Old Fields) and the details panel (`getServiceDetails()`);
+- adding and removing domains when they are registered or expire, and sending a changed client
+  name (`domainReady()`, `domainGone()`, `clientChanged()`);
+- a daily run (`dailyJob()`): until something calls it, accounts whose grace period is over are
+  not deleted by themselves;
+- the exact form of the customer's choices from the order form.
+
 ## v2.5.3 — 2026-12-24
 
 ### Fixed

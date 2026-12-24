@@ -14,8 +14,15 @@ on:
         required: true
 
 jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build:
     name: Build release ZIP
+    needs: ci
     runs-on: ubuntu-latest
     permissions:
       contents: write   # required to create releases and upload assets

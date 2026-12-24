@@ -1,55 +1,31 @@
 <?php
 
 /**
- * paneldns — HostBill server module for selling PanelDNS sub-client DNS hosting.
+ * paneldns — HostBill provisioning module for selling DNS hosting with PanelDNS.
  *
- * v2.5.3 — PASS-03: the current password rule (15 characters, 72 bytes, not in a known
- *           leak); the User-Agent sends the module version (UA-VERSION-01).
- * v2.5.2 — generic client errors on 0/5xx (ERR-LEAK-01); JS-string delete confirm;
- *           exact ?name= auto-delete lookup; cache keys by server; first-page admin
- *           zone list; welcome email sent without the link when SSO fails; a refused
- *           zone name shows "This zone name is unavailable." (ZONE-OWN-03).
- * v2.5.1 — API parity with PanelDNS 3.152.0: zone import sends zone_file (51,200-char
- *           cap); every list pages by the API's meta; short service passwords replaced;
- *           effective nameservers; zone-delete warnings shown.
- * v2.5.0 — SEC-LINK-01: never link a service to an existing sub-client by email.
- *           Bulk Sync reports email matches for an admin to verify instead of
- *           linking them; Create explains an email conflict instead of failing blind.
- * v2.3.0 — auto-create/delete zone on domain lifecycle, bulk sync, grace expiry,
- *           updateClient(), getAccounts(), terminateDomain() hooks.
- * v2.0.0 — reseller-tier Reseller API (/api/v1). Provisions sub-clients.
+ * For a reseller with a PanelDNS account. Each HostBill service gets one PanelDNS
+ * sub-client, through the Reseller API (/api/v1):
  *
- * UPGRADE NOTE: v1.x used the Platform API (/platform/v1) to provision
- * reseller orgs. v2.0.0 is a BREAKING rebuild to the reseller tier so
- * this module matches paneldns-reseller-whmcs feature-for-feature.
+ *   Create        → POST   /sub-clients
+ *   Suspend       → PATCH  /sub-clients/{id} {status: suspended}
+ *   Unsuspend     → PATCH  /sub-clients/{id} {status: active}
+ *   Terminate     → DELETE /sub-clients/{id}, at once or after a grace period
+ *   ChangePackage → PATCH  /sub-clients/{id} {zone_limit, max_records}
  *
- * Drives the reseller-tier API (/api/v1). Used by a reseller who has a
- * PanelDNS org and wants to sell DNS hosting to their own customers via
- * HostBill:
+ * What HostBill documents, and what this file uses of it:
+ *   - The class extends HostingModule, connect() is called first, the method names above and
+ *     testConnection(), $options, $details, $serverFields, addError() and addInfo():
+ *     https://github.com/HostBill-zz/oop_devkit (advancedexample) and
+ *     https://web.archive.org/web/20120611043108/http://dev.hostbillapp.com/dev-kit/provisioning-modules/
+ *   - $this->db is a PDO connection:
+ *     https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/492193/Using+native+PHP+mysql+functions+in+HostBill
+ *   - The table hb_accounts holds the services:
+ *     https://hooks.hostbillapp.com/accounts/before_accountcreate.html
  *
- *   - HostBill Create        → POST /api/v1/sub-clients
- *   - HostBill Suspend       → PATCH /api/v1/sub-clients/{id} {status: suspended}
- *   - HostBill Unsuspend     → PATCH /api/v1/sub-clients/{id} {status: active}
- *   - HostBill Terminate     → DELETE /api/v1/sub-clients/{id}
- *   - HostBill ChangePackage → PATCH /api/v1/sub-clients/{id} {zone_limit, max_records}
- *   - Client SSO             → POST /api/v1/sub-clients/{id}/sso-token → 302 redirect
+ * Methods marked "NOT CONFIRMED" are entry points HostBill's public documentation does not
+ * mention: they work when called, but nothing shows that HostBill calls them.
  *
- * Authentication: a per-user Sanctum Bearer token issued by the reseller's
- * PanelDNS dashboard (Dashboard → API Tokens), of the form `<id>|pdns_…`. Scopes
- * required: sub_clients:read/write, zones:read/write, records:read/write (the
- * embedded DNS manager and the domain zone hooks call /zones and /records).
- *
- * HostBill conventions:
- *   - Class name MUST match the file name (without class. prefix and .php).
- *   - Extends HostingModule (HostBill base class for provisioning modules).
- *   - connect($connect) is called before every lifecycle method.
- *   - Return true/false from lifecycle methods; call $this->addError() for
- *     failures, $this->addInfo() for success messages.
- *   - $this->client_data   — client details (email, firstname, lastname, …).
- *   - $this->account_details — service/account details (id, server_id, …).
- *   - $this->options       — product-level configuration (shared across all
- *     accounts on the same product).
- *   - $this->details       — per-account data (stored per service).
+ * Changes per version: CHANGELOG.md.
  *
  * File: includes/modules/Hosting/paneldns/class.paneldns.php
  *
@@ -70,7 +46,7 @@ class paneldns extends HostingModule
      * Module version — bump in lockstep with the repo release tag and
      * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
      */
-    protected $version = '2.5.3';
+    protected $version = '2.6.0';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
@@ -83,12 +59,17 @@ class paneldns extends HostingModule
     const PASSWORD_MIN = 15;
     const PASSWORD_MAX_BYTES = 72;
 
+    /** PanelDNS's limits for a sub-client: name, zone_limit, max_records. */
+    const NAME_MAX    = 128;
+    const ZONES_MAX   = 10000;
+    const RECORDS_MAX = 100000;
 
     /**
-     * Server fields shown in Settings → Apps when configuring the server.
-     * 'hostname' = PanelDNS base URL (e.g. https://my.paneldns.io).
-     * 'hash'     = Reseller API key (Sanctum Bearer token).
-     * 'ssl'      = TLS certificate verification (keep ON in production).
+     * Server fields shown in Settings → Apps.
+     *
+     * CONNECT-01: 'hash' is a field of the sample kit, but the guide does not list it among
+     * the values connect() receives, while it does list 'password'. So the token can also be
+     * put in 'password', in case a HostBill version does not pass 'hash' on.
      */
     protected $serverFields = [
         'hostname'    => true,
@@ -96,109 +77,90 @@ class paneldns extends HostingModule
         'maxaccounts' => false,
         'status_url'  => false,
         'username'    => false,
-        'password'    => false,
+        'password'    => true,
         'hash'        => true,
-        'ssl'         => true,
+        'ssl'         => false,
         'nameservers' => false,
     ];
 
     protected $serverFieldsDescription = [
-        'hostname' => 'PanelDNS Base URL (e.g. https://my.paneldns.io)',
-        'hash'     => 'Reseller API Key (PanelDNS dashboard → API Tokens; scopes sub_clients, zones and records, read + write)',
-        'ssl'      => 'Verify TLS Certificate (recommended: ON)',
+        'hostname' => 'PanelDNS address (e.g. https://my.paneldns.io)',
+        'hash'     => 'PanelDNS API token (PanelDNS dashboard, API Tokens)',
+        'password' => 'Leave empty. Put the API token here only if Test Connection says no token is set',
     ];
 
     /**
-     * Product-level configuration options.
-     * These values are the same for all accounts created from a given product.
-     *
-     * option1  — Zone Limit (0 = inherit org plan limit)
-     * option2  — Max Records Per Zone (0 = inherit org plan limit)
-     * option3  — Send Welcome Email on Create (yes/no)
-     * option4  — NS1 Hostname override (shown in welcome email / client area)
-     * option5  — NS2 Hostname override
-     * option6  — NS3 Hostname override
-     * option7  — NS4 Hostname override
-     * option8  — SOA Email (shown in welcome email)
-     * option9  — Auto-Create Zone on Domain Order (yes/no)
-     * option10 — Auto-Delete Zone on Domain Expiry (yes/no): on terminateDomain(), delete
-     *            the zone named after the service's domain. Service Terminate deletes the
-     *            sub-client, and PanelDNS 3.106.1+ deletes its zones then regardless
-     *            (except Panel Sync zones, which go back to the org).
-     * option11 — Termination Grace Period (days; 0 = delete immediately)
+     * Product settings, the same for every service of a product. HostBill stores them by
+     * position: add new ones at the end, never in between.
      */
     protected $options = [
         'option1'  => ['name' => 'Zone Limit',                        'value' => '5',   'type' => 'input', 'default' => '5'],
-        'option2'  => ['name' => 'Max Records Per Zone',               'value' => '100', 'type' => 'input', 'default' => '100'],
-        'option3'  => ['name' => 'Send Welcome Email',                 'value' => '1',   'type' => 'check', 'default' => '1'],
-        'option4'  => ['name' => 'NS1 Hostname',                       'value' => '',    'type' => 'input', 'default' => ''],
-        'option5'  => ['name' => 'NS2 Hostname',                       'value' => '',    'type' => 'input', 'default' => ''],
-        'option6'  => ['name' => 'NS3 Hostname',                       'value' => '',    'type' => 'input', 'default' => ''],
-        'option7'  => ['name' => 'NS4 Hostname',                       'value' => '',    'type' => 'input', 'default' => ''],
-        'option8'  => ['name' => 'SOA Email',                          'value' => '',    'type' => 'input', 'default' => ''],
-        'option9'  => ['name' => 'Auto-Create Zone on Domain Order',   'value' => '1',   'type' => 'check', 'default' => '1'],
-        'option10' => ['name' => 'Auto-Delete Zone on Domain Expiry',  'value' => '0',   'type' => 'check', 'default' => '0'],
-        'option11' => ['name' => 'Termination Grace Period (Days)',     'value' => '0',   'type' => 'input', 'default' => '0'],
+        'option2'  => ['name' => 'Max Records Per Zone',              'value' => '100', 'type' => 'input', 'default' => '100'],
+        'option3'  => ['name' => 'Send Welcome Email',                'value' => '1',   'type' => 'check', 'default' => '1'],
+        'option4'  => ['name' => 'NS1 Hostname',                      'value' => '',    'type' => 'input', 'default' => ''],
+        'option5'  => ['name' => 'NS2 Hostname',                      'value' => '',    'type' => 'input', 'default' => ''],
+        'option6'  => ['name' => 'NS3 Hostname',                      'value' => '',    'type' => 'input', 'default' => ''],
+        'option7'  => ['name' => 'NS4 Hostname',                      'value' => '',    'type' => 'input', 'default' => ''],
+        'option8'  => ['name' => 'SOA Email (only for the welcome email)', 'value' => '', 'type' => 'input', 'default' => ''],
+        'option9'  => ['name' => 'Auto-Create Zone on Domain Order',  'value' => '1',   'type' => 'check', 'default' => '1'],
+        'option10' => ['name' => 'Auto-Delete Zone on Domain Expiry', 'value' => '0',   'type' => 'check', 'default' => '0'],
+        'option11' => ['name' => 'Termination Grace Period (Days)',   'value' => '0',   'type' => 'input', 'default' => '0'],
+        // New in 2.6.0.
+        'option12' => ['name' => 'DNS Server ID (empty = the default in PanelDNS)', 'value' => '', 'type' => 'input', 'default' => ''],
+        'option13' => ['name' => 'Service Name Shown to Customers',   'value' => 'DNS Hosting', 'type' => 'input', 'default' => 'DNS Hosting'],
+        'option14' => ['name' => 'Allow Domains Not in the Client\'s Account', 'value' => '0', 'type' => 'check', 'default' => '0'],
+        'option15' => ['name' => 'Records for New Domains (name type value, separated by |)', 'value' => '', 'type' => 'input', 'default' => ''],
+        'option16' => ['name' => 'Welcome Email Subject (empty = standard)', 'value' => '', 'type' => 'input', 'default' => ''],
+        'option17' => ['name' => 'Welcome Email Text (empty = standard; | starts a new line)', 'value' => '', 'type' => 'input', 'default' => ''],
     ];
 
     /**
-     * Per-account details stored by HostBill against each individual service.
-     *
-     * option1 — PanelDNS Sub-client ID (set after Create; used by all hooks).
-     * option2 — Grace Period Deadline (YYYY-MM-DD; set by Terminate when grace > 0).
-     * option3 — Zone Limit Override (per-account; 0 = use product-level option1 default).
-     *           Mirrors $params['configoptions']['Zone Limit'] in the WHMCS module.
-     *           Set this on an individual service to give one customer a different quota
-     *           without changing the product default for everyone else.
-     * option4 — Max Records Per Zone Override (per-account; 0 = use product-level option2).
-     *           Mirrors $params['configoptions']['Max Records Per Zone'] in the WHMCS module.
+     * FIELDS-01 (2.6.0): the fields of one service. 1 to 3 are username, password and domain
+     * in both of HostBill's sample modules, so ours start at 4. Up to 2.5.3 they were:
+     * 1 Sub-client ID, 2 deletion date, 3 zone limit override, 4 record limit override.
+     * Field 4 kept its meaning; see hasOldFields() and moveOldFields().
      */
     protected $details = [
-        'option1' => [
-            'name'    => 'PanelDNS Sub-client ID',
-            'value'   => false,
-            'type'    => 'input',
-            'default' => false,
-        ],
-        'option2' => [
-            'name'    => 'Grace Period Deadline',
-            'value'   => '',
-            'type'    => 'input',
-            'default' => '',
-        ],
-        'option3' => [
-            'name'    => 'Zone Limit Override',
-            'value'   => '0',
-            'type'    => 'input',
-            'default' => '0',
-        ],
-        'option4' => [
-            'name'    => 'Max Records Per Zone Override',
-            'value'   => '0',
-            'type'    => 'input',
-            'default' => '0',
-        ],
+        'option1' => ['name' => 'username', 'value' => false, 'type' => 'input',  'default' => false],
+        'option2' => ['name' => 'password', 'value' => false, 'type' => 'input',  'default' => false],
+        'option3' => ['name' => 'domain',   'value' => false, 'type' => 'hidden', 'default' => false],
+        'option4' => ['name' => 'Max Records Per Zone Override (0 = none)', 'value' => '0', 'type' => 'input', 'default' => '0'],
+        'option5' => ['name' => 'PanelDNS Sub-client ID', 'value' => '', 'type' => 'input', 'default' => ''],
+        'option6' => ['name' => 'Deletion Date (set by the module)', 'value' => '', 'type' => 'input', 'default' => ''],
+        'option7' => ['name' => 'Zone Limit Override (0 = none)', 'value' => '0', 'type' => 'input', 'default' => '0'],
     ];
 
-    /**
-     * Custom admin buttons shown on the service detail page.
-     * HostBill calls the named method on this class when clicked.
-     */
+    const FIELD_MAX_RECORDS = 'option4';
+    const FIELD_SUB_CLIENT  = 'option5';
+    const FIELD_DELETE_ON   = 'option6';
+    const FIELD_ZONE_LIMIT  = 'option7';
+
+    /** Admin buttons, label => method. NOT CONFIRMED: `$buttons` is in no public HostBill document. */
     protected $buttons = [
         'Resend Welcome Email' => 'resendWelcome',
         'Resync Status'        => 'resyncStatus',
         'Bulk Sync'            => 'bulkSync',
         'Process Grace Expiry' => 'processGraceExpiry',
+        'Move Old Fields'      => 'moveOldFields',
     ];
 
     // ── Internal state ────────────────────────────────────────────────────────
 
     /** @var PanelDnsApiHb|null */ private $api = null;
 
+    /** Why there is no connection, for staff. */
+    private ?string $connectProblem = null;
+
+    /** The customer's request, given to customerPage(). */
+    private array $get = [];
+    private array $post = [];
+    private string $uri = '/';
+
+    /** FORM-KEEP-01: what was typed in a form that was refused, by form name. */
+    private array $typed = [];
+
     /**
      * CACHE-01: 60-second in-process summary cache keyed by server identity + sub-client ID.
-     * Prevents repeated subClientSummary() API calls when HostBill renders
-     * the admin detail panel, client area, and usage graphs in the same request.
      *
      * @var array<string, array{ts: int, resp: array}>
      */
@@ -206,155 +168,279 @@ class paneldns extends HostingModule
 
     /**
      * CACHE-02: 5-minute in-process cache of the org's nameservers, keyed by identity
-     * hash. Prevents repeated /api/v1/org/nameservers calls within one request. Product
-     * NS overrides are not cached (CACHE-KEY-01).
+     * hash. Product NS overrides are not cached (CACHE-KEY-01).
      *
      * @var array<string, array{ts: int, ns: string[]}>
      */
     private static array $nsCache = [];
 
-    // ── HostBill lifecycle ────────────────────────────────────────────────────
+    // ── Connection ────────────────────────────────────────────────────────────
 
     /**
-     * Called by HostBill before every other method.
-     * Receives the server app configuration from Settings → Apps.
+     * Called by HostBill before every other method, with the App's settings.
      *
-     * @param array $connect {
-     *   'hostname' string  PanelDNS base URL
-     *   'hash'     string  Reseller API key (Sanctum Bearer token)
-     *   'secure'   int     1 = verify TLS, 0 = skip
-     * }
+     * CONNECT-01: no type on the parameter, as in HostBill's sample: a type its own class
+     * does not have would stop the module from loading. The address arrives as `host` in the
+     * guide and as `hostname` in the sample kit, so both are read. The guide and the sample
+     * also differ on the name of the SSL setting; it is not used, because the connection is
+     * always HTTPS and the certificate is always checked (TLS-01).
+     *
+     * @param array $connect
      */
-    public function connect(array $connect): void
+    public function connect($connect)
     {
-        $baseUrl   = rtrim((string) ($connect['hostname'] ?? ''), '/');
-        $apiKey    = (string) ($connect['hash'] ?? '');
-        $tlsVerify = !empty($connect['secure']);
+        $this->api = null;
+        $value     = static fn (string $key): string =>
+            is_array($connect) && is_scalar($connect[$key] ?? null) ? trim((string) $connect[$key]) : '';
 
-        // SSRF pre-flight: reject if base URL resolves to a private/reserved IP.
-        $host = parse_url($baseUrl, PHP_URL_HOST);
-        if ($host !== null && $host !== false) {
-            $resolved = gethostbyname($host);
-            if (self::isPrivateOrUnresolvable($resolved, $host)) {
-                $this->api = null;
-                return;
-            }
+        $address = $value('hostname') !== '' ? $value('hostname') : $value('host');
+        $token   = $value('hash');
+        if ($token === '' && preg_match('/^\d+\|\S+$/D', $value('password')) === 1) {
+            $token = $value('password');
         }
 
-        $this->api = new PanelDnsApiHb($baseUrl, $apiKey, PanelDnsApiHb::MODE_RESELLER, $tlsVerify);
+        if ($address === '') {
+            $this->connectProblem = 'No server address is set.';
+            return;
+        }
+        if ($token === '') {
+            $this->connectProblem = 'No API token is set.';
+            return;
+        }
+        if (preg_match('/^[\x21-\x7E]+$/D', $token) !== 1) {
+            $this->connectProblem = 'The API token has spaces or other characters a token cannot have.';
+            return;
+        }
+
+        $api = $this->makeApi(str_contains($address, '://') ? $address : 'https://' . $address, $token);
+        $this->connectProblem = $api->addressProblem();
+        if ($this->connectProblem === null) {
+            $this->api = $api;
+        }
     }
 
-    /**
-     * Called when admin clicks "Test Connection" on the App configuration page.
-     */
+    protected function makeApi(string $baseUrl, string $token): PanelDnsApiHb
+    {
+        return new PanelDnsApiHb($baseUrl, $token, PanelDnsApiHb::MODE_RESELLER);
+    }
+
+    /** Called when staff press "Test Connection" on the App. */
     public function testConnection(): bool
     {
-        if (!$this->api) {
-            $this->addError('PanelDNS: server hostname is invalid or resolves to a private IP.');
+        $report = $this->setupReport();
+        foreach ($report['problems'] as $problem) {
+            $this->addError('PanelDNS: ' . $problem);
+        }
+        foreach ($report['notes'] as $note) {
+            $this->addInfo('PanelDNS: ' . $note);
+        }
+        if ($report['problems'] !== []) {
             return false;
         }
-
-        // Use /api/v1/summary rather than /ping so the token scopes are verified.
-        $resp = $this->api->summary();
-        if (!$resp['ok']) {
-            $this->addError('PanelDNS: authentication failed — check the Reseller API Key.');
-            return false;
-        }
-
         $this->addInfo('PanelDNS: connection OK.');
         return true;
     }
 
+    /** SETUP-CHECK-01: scopes without which no customer can be set up. */
+    const SCOPES_NEEDED = ['sub_clients:read', 'sub_clients:write'];
+
+    /** SETUP-CHECK-01: scope => what does not work without it. */
+    const SCOPES_USED = [
+        'zones:read'    => 'customers cannot see their domains',
+        'zones:write'   => 'customers cannot add, delete or import a domain',
+        'records:read'  => 'customers cannot see their records',
+        'records:write' => 'customers cannot change their records',
+    ];
+
+    /** SETUP-CHECK-01: warn this many days before the token expires. */
+    const TOKEN_WARN_DAYS = 14;
+
     /**
-     * Create a new PanelDNS sub-client for this service.
+     * SETUP-CHECK-01: what is wrong with the connection (problems: it will not work) and what
+     * staff should know (notes). GET /api/v1/token says what the token may do; an older
+     * PanelDNS answers 404 and only the connection itself is checked.
      *
-     * On success: sets $this->details['option1']['value'] to the new sub-client ID.
-     * Returns true so HostBill marks the service Active.
+     * @return array{problems: string[], notes: string[]}
      */
+    public function setupReport(): array
+    {
+        if (!$this->api) {
+            return ['problems' => [$this->connectProblem ?? 'The server connection is not set up.'], 'notes' => []];
+        }
+
+        $resp = $this->api->tokenInfo();
+        if ((int) $resp['status'] === 404) {
+            $resp = $this->api->summary();
+            return $resp['ok']
+                ? ['problems' => [], 'notes' => ['this PanelDNS version cannot say what the API token may do, so its scopes and expiry date were not checked.']]
+                : ['problems' => [self::connectionReason($resp)], 'notes' => []];
+        }
+        if (!$resp['ok'] || !is_array($resp['data'])) {
+            return ['problems' => [self::connectionReason($resp)], 'notes' => []];
+        }
+
+        $token    = $resp['data'];
+        $problems = [];
+        $notes    = [];
+        if (!empty($token['restricted'])) {
+            $problems[] = 'This API token is limited to selected domains, so it cannot set up customers. Create a token without that limit.';
+        } elseif (is_array($token['scopes'] ?? null)) {
+            $has     = array_map('strval', array_filter($token['scopes'], 'is_scalar'));
+            $missing = static fn (array $want): array => in_array('*', $has, true) ? [] : array_values(array_diff($want, $has));
+            if ($missing(self::SCOPES_NEEDED) !== []) {
+                $problems[] = 'The API token is missing scopes the module cannot work without: '
+                    . implode(', ', $missing(self::SCOPES_NEEDED)) . '.';
+            }
+            foreach ($missing(array_keys(self::SCOPES_USED)) as $scope) {
+                $notes[] = "the API token is missing the scope {$scope}: " . self::SCOPES_USED[$scope] . '.';
+            }
+        }
+
+        if (is_numeric($token['days_left'] ?? null)) {
+            $days = (int) $token['days_left'];
+            if ($days <= self::TOKEN_WARN_DAYS) {
+                $notes[] = 'the API token expires ' . ($days < 1 ? 'today' : "in {$days} day" . ($days === 1 ? '' : 's'))
+                    . '. Everything stops then. Create a new token and enter it here.';
+            } else {
+                $notes[] = "the API token has {$days} days left.";
+            }
+        }
+
+        if (array_key_exists('default_dns_server', $token) && $token['default_dns_server'] === null) {
+            $notes[] = 'PanelDNS has no default DNS server, so new domains will not work. Choose one in PanelDNS,'
+                . ' or enter a "DNS Server ID" on each product.';
+        }
+        return ['problems' => $problems, 'notes' => $notes];
+    }
+
+    /** TESTCONN-01: why the connection does not work, one reason per cause. */
+    private static function connectionReason(array $resp): string
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        return match (true) {
+            $status === 0   => 'No answer from the server. Check the address, and that this HostBill server can reach it.',
+            $status === 401 => 'The API token was refused. It may have expired (most tokens last 90 days) or been deleted. Create a new one in PanelDNS.',
+            $status === 403 => 'PanelDNS refused this request: ' . self::plain((string) $resp['error'])
+                . ' If the token only works from certain IP addresses, add this server\'s address to it.',
+            $status === 429 => 'PanelDNS is busy. ' . self::plain((string) $resp['error']),
+            $status >= 500  => "PanelDNS has a problem right now (HTTP {$status}). Try again later.",
+            default         => "The server answered, but not like PanelDNS (HTTP {$status}). Check the address.",
+        };
+    }
+
+    // ── HostBill lifecycle ────────────────────────────────────────────────────
+
+    /** Set up a PanelDNS account for this service, or wake up the one it has. */
     public function Create(): bool
     {
-        try {
-            return $this->doCreate();
-        } catch (\Throwable $e) {
-            // ERR-01: never surface stack traces or token values to the HostBill UI.
-            error_log('[paneldns-hostbill] Create exception: ' . get_class($e) . ': ' . $e->getMessage());
-            $this->addError('PanelDNS: unexpected error during provisioning — check server error log.');
-            return false;
-        }
+        return $this->run('Create', fn (): bool => $this->doCreate());
     }
 
     private function doCreate(): bool
     {
-        if (!$this->api) {
-            $this->addError('PanelDNS: server connection not initialised — check App configuration.');
-            return false;
-        }
-
-        // LICENCE-HB-01: licence gate, live. Gates provisioning ONLY - suspend,
-        // unsuspend, cancel and every read path stay open, so a lapsed subscription
-        // never strands existing customers or blocks an orderly wind-down.
-        //
-        // The slug MUST be REQUIRED_MODULE_RESELLER ('whmcs-reseller'), not the bare
-        // 'reseller' this line carried while commented out. The server never emits
-        // 'reseller', so that spelling matched nothing and would have locked every
-        // install on a healthy active subscription. Verified against a live server on
-        // an active plan:
-        //
-        //   'reseller'        -> locked   "status: active (module not unlocked)"
-        //   'whmcs-reseller'  -> UNLOCKED "Subscription active"
-        //
-        // Use the constant, never a literal, so this cannot drift again.
+        // LICENCE-HB-01: gates setting up accounts ONLY: suspend, unsuspend, cancel and every
+        // read path stay open, so a lapsed subscription never strands existing customers.
+        // The slug must be REQUIRED_MODULE_RESELLER ('whmcs-reseller'): the server never sends
+        // a bare 'reseller', which would lock every install.
         if ($err = PanelDnsLicenceCheckHb::gateOrError($this->api, PanelDnsLicenceCheckHb::REQUIRED_MODULE_RESELLER)) {
-            $this->addError($err);
+            $this->addError(self::plain($err));
             return false;
         }
 
-        // Idempotency: if already provisioned, just unsuspend.
+        $limits   = $this->limits();
         $existing = $this->subClientId();
         if ($existing > 0) {
-            $resp = $this->api->patchSubClient($existing, ['status' => 'active']);
+            $resp = $this->api->patchSubClient($existing, ['status' => 'active'] + $limits);
             if ($resp['ok']) {
-                $this->addInfo("PanelDNS: sub-client #{$existing} unsuspended (idempotent create).");
+                $this->setDetail(self::FIELD_DELETE_ON, '');
+                $this->addInfo("PanelDNS: sub-client #{$existing} is active again, with this service's current limits.");
                 return true;
             }
-            $this->addError('PanelDNS: unsuspend failed — see module activity log.');
-            return false;
+            if ((int) $resp['status'] !== 404) {
+                return $this->staffError('could not reactivate sub-client #' . $existing, $resp);
+            }
+            // RETURN-01: the old account is gone. Set up a new one; the old number is only
+            // replaced once that worked.
+            $this->addInfo("PanelDNS: sub-client #{$existing} no longer exists, so a new one is being set up.");
         }
 
-        $clientName = trim(
-            (($this->client_data['firstname'] ?? '') . ' ' . ($this->client_data['lastname'] ?? ''))
+        [$newId, $generated, $resp] = $this->createSubClient(
+            $this->client_data,
+            $limits,
+            'active',
+            (string) ($this->account_details['password'] ?? '')
         );
-        if ($clientName === '') {
-            $clientName = $this->client_data['email'] ?? 'unknown';
+        if ($newId <= 0) {
+            // SEC-LINK-01: the email already belongs to a PanelDNS account. Stop and tell the
+            // staff. Never look that account up and never store its ID: HostBill does not
+            // verify client emails, so whoever typed it may not own that account.
+            if (self::isEmailConflict($resp)) {
+                $this->addError(self::emailConflictMessage(trim((string) ($this->client_data['email'] ?? ''))));
+                return false;
+            }
+            return $resp['ok']
+                ? $this->staffFail('the sub-client was created, but PanelDNS returned no ID.')
+                : $this->staffError('could not create the sub-client', $resp);
         }
 
-        // CFG-01: per-account override takes precedence over product-level default.
-        // Mirrors $params['configoptions']['Zone Limit'] in the WHMCS module.
-        $zoneLimit  = $this->resolveZoneLimit();
-        $maxRecords = $this->resolveMaxRecords();
+        // The guide says fields changed in Create are saved with the service.
+        $this->setDetail(self::FIELD_SUB_CLIENT, (string) $newId);
+        $this->setDetail(self::FIELD_DELETE_ON, '');
 
-        // GDPR-LEGAL-01: stamp legal consent at provisioning time so the
-        // sub-client account is covered from creation (actor_type=reseller_api).
-        $legalResp    = $this->api->getResellerLegalVersion();
-        $legalVersion = ($legalResp['ok'] ?? false) ? (string) ($legalResp['data']['version'] ?? '') : '';
+        // PASS-02: the HostBill password was not usable, so nobody knows this one.
+        if ($generated) {
+            $this->addInfo('PanelDNS: the service password does not meet PanelDNS\'s password rule (at least '
+                . self::PASSWORD_MIN . ' characters, at most ' . self::PASSWORD_MAX_BYTES . ' bytes, and not '
+                . 'found in a known data leak), so the sub-client got a random password instead. The password '
+                . 'HostBill shows will not work there; the customer can use Forgot password.');
+        }
 
-        // PASS-01 / PASS-02: send the HostBill service password when PanelDNS will take it;
-        // otherwise a random one. See subClientPassword().
-        [$password, $generated] = self::subClientPassword((string) ($this->account_details['password'] ?? ''));
+        $ns = $this->resolveNameservers();
+        if ($ns !== []) {
+            $this->addInfo('PanelDNS nameservers: ' . implode(', ', $ns));
+        }
 
-        $clientEmail = trim((string) ($this->client_data['email'] ?? ''));
+        // None of the rest may undo the account that was just created.
+        if ($this->optionOn('option9') && $this->serviceDomain() !== '') {
+            $this->addInfo('PanelDNS: ' . $this->addServiceDomain($this->serviceDomain()));
+        }
+        if ($this->optionOn('option3')) {
+            $problem = $this->sendWelcomeEmail();
+            if ($problem !== null) {
+                $this->addInfo('PanelDNS: the welcome email was NOT sent: ' . $problem);
+            }
+        }
+
+        $this->addInfo("PanelDNS: sub-client #{$newId} created.");
+        return true;
+    }
+
+    /**
+     * Create a sub-client. Never retries with another email.
+     *
+     * @param array{zone_limit:int, max_records:int} $limits
+     * @return array{0:int, 1:bool, 2:array} [new ID or 0, the usable password was replaced, response]
+     */
+    private function createSubClient(array $client, array $limits, string $status, string $servicePassword): array
+    {
+        $email = trim((string) ($client['email'] ?? ''));
+        $name  = self::clientName($client);
+
+        // PASS-01 / PASS-02: see subClientPassword().
+        [$password, $generated] = self::subClientPassword($servicePassword);
 
         $payload = [
-            'name'               => $clientName,
-            'email'              => $clientEmail,
+            'name'               => $name !== '' ? $name : mb_substr($email, 0, self::NAME_MAX, 'UTF-8'),
+            'email'              => $email,
             'password'           => $password,
-            'zone_limit'         => $zoneLimit,
-            'max_records'        => $maxRecords,
-            'status'             => 'active',
+            'status'             => $status,
             'terms_acknowledged' => true,
-        ];
-        if ($legalVersion !== '') {
-            $payload['terms_version'] = $legalVersion;
+        ] + $limits;
+
+        // GDPR-LEGAL-01: which version of the terms the customer accepted.
+        $legal = $this->api->getResellerLegalVersion();
+        if ($legal['ok'] && (string) ($legal['data']['version'] ?? '') !== '') {
+            $payload['terms_version'] = (string) $legal['data']['version'];
         }
 
         $resp = $this->api->createSubClient($payload);
@@ -368,1231 +454,1792 @@ class paneldns extends HostingModule
             $resp                = $this->api->createSubClient($payload);
         }
 
-        if (!$resp['ok']) {
-            // SEC-LINK-01: the email already belongs to a PanelDNS account. Stop and
-            // tell the admin. Do not retry with an altered email, and do not look the
-            // existing account up and store its ID: HostBill does not verify client
-            // emails, so whoever typed it may not own that account.
-            if (self::isEmailConflict($resp)) {
-                $this->addError(self::emailConflictMessage($clientEmail));
-                return false;
-            }
-            $this->addError('PanelDNS: sub-client creation failed — see module activity log.');
-            return false;
-        }
-
-        $newId = (int) ($resp['data']['id'] ?? 0);
-        if ($newId <= 0) {
-            $this->addError('PanelDNS: sub-client created but no ID returned.');
-            return false;
-        }
-
-        // Persist sub-client ID in per-account details so all future hooks can find it.
-        $this->details['option1']['value'] = (string) $newId;
-
-        // PASS-02: the HostBill password was not usable, so the customer's PanelDNS
-        // password is one nobody knows. They get in by single sign-on (the client-area
-        // buttons and the welcome email link) or Forgot password on the portal.
-        if ($generated) {
-            $this->addInfo('PanelDNS: the service password does not meet PanelDNS\'s password rule (at least '
-                . self::PASSWORD_MIN . ' characters, at most ' . self::PASSWORD_MAX_BYTES . ' bytes, and not '
-                . 'found in a known data leak), so the sub-client got a random password instead. The password HostBill shows will not work on the PanelDNS portal; the '
-                . 'customer signs in from the client area (single sign-on) or uses Forgot password.');
-        }
-
-        // NS-NOTES-01: surface assigned nameservers to admin via addInfo() so
-        // support staff can tell the client where to point their domain without
-        // opening PanelDNS. Mirrors WHMCS writeNameserversToServiceNotes().
-        $ns = $this->resolveNameservers();
-        if (!empty($ns)) {
-            $this->addInfo('PanelDNS nameservers: ' . implode(', ', $ns));
-        }
-
-        if (!empty($this->options['option3']['value'])) {
-            $this->sendWelcomeEmail($newId);
-        }
-
-        // DOMAIN-01: auto-create a DNS zone for the service domain on provisioning.
-        // option9 = "Auto-Create Zone on Domain Order". Non-fatal — a zone creation
-        // failure must never roll back sub-client provisioning.
-        if (!empty($this->options['option9']['value'])) {
-            $domain = trim((string) ($this->account_details['domain'] ?? ''));
-            if ($domain !== '') {
-                $this->doAutoCreateZone($domain);
-            }
-        }
-
-        $this->addInfo("PanelDNS: sub-client #{$newId} created successfully.");
-        return true;
+        return [$resp['ok'] ? (int) ($resp['data']['id'] ?? 0) : 0, $generated, $resp];
     }
 
-    /**
-     * Suspend the sub-client's PanelDNS account (e.g. overdue invoice).
-     */
+    /** Suspend the PanelDNS account (for example an overdue invoice). */
     public function Suspend(): bool
     {
-        try {
-            if (!$this->api) { $this->addError('PanelDNS: server connection not initialised.'); return false; }
+        return $this->run('Suspend', function (): bool {
             $id = $this->subClientId();
-            if ($id <= 0) { $this->addError('PanelDNS: no Sub-client ID found — cannot suspend (was the service provisioned?).'); return false; }
+            if ($id <= 0) {
+                return $this->staffFail('this service has no Sub-client ID, so there is nothing to suspend. Was it ever created?');
+            }
             $resp = $this->api->patchSubClient($id, ['status' => 'suspended']);
-            if (!$resp['ok']) { $this->addError('PanelDNS: suspend failed — see module activity log.'); return false; }
+            if (!$resp['ok']) {
+                return $this->staffError("could not suspend sub-client #{$id}", $resp);
+            }
             $this->addInfo("PanelDNS: sub-client #{$id} suspended.");
             return true;
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] Suspend exception: ' . get_class($e) . ': ' . $e->getMessage());
-            $this->addError('PanelDNS: unexpected error during suspend — check server error log.');
-            return false;
-        }
+        });
     }
 
-    /**
-     * Unsuspend the sub-client's PanelDNS account (e.g. invoice paid).
-     */
+    /** Unsuspend the PanelDNS account (for example a paid invoice). */
     public function Unsuspend(): bool
     {
-        try {
-            if (!$this->api) { $this->addError('PanelDNS: server connection not initialised.'); return false; }
+        return $this->run('Unsuspend', function (): bool {
             $id = $this->subClientId();
-            if ($id <= 0) { $this->addError('PanelDNS: no Sub-client ID found — cannot unsuspend.'); return false; }
+            if ($id <= 0) {
+                return $this->staffFail('this service has no Sub-client ID, so there is nothing to unsuspend. Run Create first.');
+            }
             $resp = $this->api->patchSubClient($id, ['status' => 'active']);
-            if (!$resp['ok']) { $this->addError('PanelDNS: unsuspend failed — see module activity log.'); return false; }
+            if (!$resp['ok']) {
+                return $this->staffError("could not unsuspend sub-client #{$id}", $resp);
+            }
+            // GRACE-01: a live service has no deletion date.
+            $this->setDetail(self::FIELD_DELETE_ON, '');
             $this->addInfo("PanelDNS: sub-client #{$id} unsuspended.");
             return true;
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] Unsuspend exception: ' . get_class($e) . ': ' . $e->getMessage());
-            $this->addError('PanelDNS: unexpected error during unsuspend — check server error log.');
-            return false;
-        }
+        });
     }
 
     /**
-     * Terminate (delete) the sub-client's PanelDNS account.
+     * Terminate the PanelDNS account.
      *
-     * GRACE-01: if option11 (Termination Grace Period) > 0, the sub-client is
-     * suspended now rather than deleted. The deadline is stored in
-     * $this->details['option2']['value'] (visible in HostBill admin) so the
-     * HostBill Task Scheduler can identify and process expired grace accounts.
-     * Wire driftSync() into HostBill Task Scheduler to run nightly.
+     * GRACE-01: with a grace period the account is suspended now and its deletion date is
+     * kept in the service's fields for processGraceExpiry().
+     *
+     * DELETE-SAFE-01 (2.6.0): deleting an account deletes its domains, so it happens only
+     * when HostBill's own table shows that no other live service uses the same account. When
+     * that cannot be read, the account is suspended and staff are told to delete it.
      */
     public function Terminate(): bool
     {
-        try {
-            if (!$this->api) { $this->addError('PanelDNS: server connection not initialised.'); return false; }
-
+        return $this->run('Terminate', function (): bool {
             $id = $this->subClientId();
             if ($id <= 0) {
-                $this->addInfo('PanelDNS: no Sub-client ID to terminate (already deleted or never provisioned).');
+                $this->addInfo('PanelDNS: this service has no Sub-client ID, so nothing was deleted. If it was set up with'
+                    . ' module 2.5.3 or older, check its fields: see "Upgrading" for 2.6.0 in CHANGELOG.md.');
                 return true;
             }
 
-            // FIX-L4: clamp grace period to prevent absurdly large values.
-            $graceDays = min(365, max(0, (int) ($this->options['option11']['value'] ?? 0)));
+            $others = $this->liveServicesUsing($id, $this->serviceId());
+            if ($others !== null && $others !== []) {
+                $this->setDetail(self::FIELD_DELETE_ON, '');
+                $this->addInfo("PanelDNS: sub-client #{$id} was kept as it is, because service #" . implode(', #', $others) . ' uses it too.');
+                return true;
+            }
 
-            if ($graceDays > 0) {
+            $graceDays = min(365, max(0, (int) $this->option('option11')));
+            if ($graceDays > 0 || $others === null) {
                 $resp = $this->api->patchSubClient($id, ['status' => 'suspended']);
-                if (!$resp['ok']) {
-                    $this->addError('PanelDNS: grace-period suspend failed — see module activity log.');
-                    return false;
+                if ((int) $resp['status'] === 404) {
+                    return $this->alreadyGone($id);
                 }
-                $deadline = date('Y-m-d', strtotime("+{$graceDays} days"));
-                // GRACE-01: persist deadline in per-account details so Task Scheduler
-                // and admins can see when the account should be hard-deleted.
-                // Mirrors [paneldns-grace:{deadline}] written to tblhosting.notes in WHMCS.
-                $this->details['option2']['value'] = $deadline;
-                $this->addInfo("PanelDNS: sub-client #{$id} suspended. Grace period ends {$deadline} "
-                    . '(stored in Grace Period Deadline field). Wire driftSync() into Task Scheduler to delete after deadline.');
+                if (!$resp['ok']) {
+                    return $this->staffError("could not suspend sub-client #{$id}", $resp);
+                }
+                $date = $graceDays > 0 ? date('Y-m-d', strtotime("+{$graceDays} days")) : '';
+                $this->setDetail(self::FIELD_DELETE_ON, $date);
+                $this->addInfo($graceDays > 0
+                    ? "PanelDNS: sub-client #{$id} suspended. It can be deleted from {$date}: press Process Grace Expiry then, or delete it in PanelDNS."
+                    : "PanelDNS: sub-client #{$id} was suspended, NOT deleted: the module could not check whether another service"
+                        . ' uses it. If none does, delete it in PanelDNS.');
                 return true;
             }
 
             $resp = $this->api->deleteSubClient($id);
-            if (!$resp['ok']) { $this->addError('PanelDNS: terminate failed — see module activity log.'); return false; }
-
-            $this->details['option1']['value'] = '';
-            $this->details['option2']['value'] = '';
-            $this->addInfo("PanelDNS: sub-client #{$id} deleted.");
+            if ((int) $resp['status'] === 404) {
+                return $this->alreadyGone($id);
+            }
+            if (!$resp['ok']) {
+                return $this->staffError("could not delete sub-client #{$id}", $resp);
+            }
+            $this->forgetAccount();
+            $this->addInfo("PanelDNS: sub-client #{$id} deleted." . ($resp['warning'] !== null ? ' ' . self::plain($resp['warning']) : ''));
             return true;
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] Terminate exception: ' . get_class($e) . ': ' . $e->getMessage());
-            $this->addError('PanelDNS: unexpected error during termination — check server error log.');
-            return false;
-        }
+        });
     }
 
-    /**
-     * Upgrade or downgrade the zone/record limits for this sub-client.
-     */
+    /** RETURN-01: PanelDNS says the account does not exist. */
+    private function alreadyGone(int $id): bool
+    {
+        if ($this->tokenIsRestricted()) {
+            return $this->staffFail("PanelDNS did not find sub-client #{$id}, but this API token only sees selected domains, so that proves nothing. Nothing was deleted.");
+        }
+        $this->forgetAccount();
+        $this->addInfo("PanelDNS: sub-client #{$id} does not exist any more, so there was nothing to delete. If you have"
+            . ' switched to another PanelDNS account since, delete it in the old one.');
+        return true;
+    }
+
+    /** A token limited to selected domains gets "not found" for every sub-client. */
+    private function tokenIsRestricted(): bool
+    {
+        $token = $this->api->tokenInfo();
+        // 404: an older PanelDNS, which cannot say. Any other failure: assume the worst.
+        return $token['ok'] ? !empty($token['data']['restricted']) : (int) $token['status'] !== 404;
+    }
+
+    private function forgetAccount(): void
+    {
+        $this->setDetail(self::FIELD_SUB_CLIENT, '');
+        $this->setDetail(self::FIELD_DELETE_ON, '');
+    }
+
+    /** Apply the limits of the service's current product, order and overrides. */
     public function ChangePackage(): bool
     {
-        try {
-            if (!$this->api) { $this->addError('PanelDNS: server connection not initialised.'); return false; }
-
+        return $this->run('ChangePackage', function (): bool {
             $id = $this->subClientId();
-            if ($id <= 0) { $this->addError('PanelDNS: no Sub-client ID — cannot change package.'); return false; }
-
-            // CFG-01: per-account override takes precedence over product-level default.
-            $zoneLimit  = $this->resolveZoneLimit();
-            $maxRecords = $this->resolveMaxRecords();
-
-            $resp = $this->api->patchSubClient($id, [
-                'zone_limit'  => $zoneLimit,
-                'max_records' => $maxRecords,
-            ]);
-            if (!$resp['ok']) { $this->addError('PanelDNS: package change failed — see module activity log.'); return false; }
-
-            $this->addInfo("PanelDNS: sub-client #{$id} updated (zones: {$zoneLimit}, records/zone: {$maxRecords}).");
+            if ($id <= 0) {
+                return $this->staffFail('this service has no Sub-client ID, so its limits cannot be changed. Run Create first.');
+            }
+            $limits = $this->limits();
+            $resp   = $this->api->patchSubClient($id, $limits);
+            if (!$resp['ok']) {
+                return $this->staffError("could not change the limits of sub-client #{$id}", $resp);
+            }
+            $this->addInfo("PanelDNS: sub-client #{$id} updated (domains: {$limits['zone_limit']}, records per domain: {$limits['max_records']}; 0 = no own limit).");
             return true;
+        });
+    }
+
+    /** Run a staff action: connection and fields first, and no exception text on screen. */
+    private function run(string $what, callable $action): bool
+    {
+        try {
+            if (!$this->api) {
+                return $this->staffFail($this->connectProblem ?? 'the server connection is not set up. Check the App.');
+            }
+            if ($this->hasOldFields()) {
+                return $this->staffFail(self::MSG_OLD_FIELDS);
+            }
+            return $action();
         } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] ChangePackage exception: ' . get_class($e) . ': ' . $e->getMessage());
-            $this->addError('PanelDNS: unexpected error during package change — check server error log.');
-            return false;
+            // ERR-01: never show exception text, and log only where it happened.
+            $this->staffLog("{$what} for service #" . $this->serviceId() . ' stopped: ' . get_class($e) . ' at line ' . $e->getLine());
+            return $this->staffFail("something unexpected went wrong during {$what}. The server's PHP error log says where.");
         }
     }
 
-    // ── Admin buttons ─────────────────────────────────────────────────────────
+    private function staffFail(string $message): bool
+    {
+        $this->addError('PanelDNS: ' . $message);
+        return false;
+    }
+
+    /** ERR-TEXT-01: a failed call with PanelDNS's own reason, for staff. Always false. */
+    private function staffError(string $what, array $resp): bool
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        $why    = $status === 404
+            ? 'PanelDNS does not know it with this API token. If it was deleted, run Create to set up a new one.'
+            : self::plain((string) ($resp['error'] ?? 'no reason given'));
+        return $this->staffFail("{$what}: {$why}" . ($status > 0 ? " (HTTP {$status})" : ''));
+    }
+
+    /** API text for HostBill's message boxes. */
+    private static function plain(string $text): string
+    {
+        return htmlspecialchars(html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8'), ENT_NOQUOTES, 'UTF-8');
+    }
+
+    private function staffLog(string $message): void
+    {
+        error_log('[paneldns-hostbill] ' . mb_substr((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $message), 0, 1000, 'UTF-8'));
+    }
+
+    // ── Moving from 2.5.3 and older ───────────────────────────────────────────
+
+    const MSG_OLD_FIELDS = 'this service still has its fields in the order of module 2.5.3 or older, so nothing was done.'
+        . ' Move them first: see "Upgrading" for 2.6.0 in CHANGELOG.md.';
 
     /**
-     * Re-mint a one-time SSO login URL and resend the welcome email.
-     * Shown as an admin button ("Resend Welcome Email") on the service page.
+     * FIELDS-01: do these fields look like 2.5.3's: a number in field 1 (now the username),
+     * nothing or a date in field 2 (now the password), a number in field 3 (now the domain)?
+     * They are never read as an account number: a username can be a number too.
      */
+    private static function looksOld(array $fields): bool
+    {
+        return trim((string) ($fields[self::FIELD_SUB_CLIENT] ?? '')) === ''
+            && preg_match('/^[1-9]\d*$/D', trim((string) ($fields['option1'] ?? ''))) === 1
+            && preg_match('/^(\d{4}-\d{2}-\d{2})?$/D', trim((string) ($fields['option2'] ?? ''))) === 1
+            && preg_match('/^\d+$/D', trim((string) ($fields['option3'] ?? ''))) === 1;
+    }
+
+    private function hasOldFields(): bool
+    {
+        return self::looksOld(array_map(static fn ($d) => is_array($d) ? ($d['value'] ?? '') : '', $this->details));
+    }
+
+    /**
+     * Staff action: move this service's fields to their new places. Whether HostBill saves
+     * fields changed outside Create is NOT CONFIRMED, so the message says what to check.
+     */
+    public function moveOldFields(): bool
+    {
+        if (!$this->hasOldFields()) {
+            $this->addInfo('PanelDNS: this service has no fields to move.');
+            return true;
+        }
+        $id   = $this->detail('option1');
+        $date = $this->detail('option2');
+        $zones = $this->detail('option3');
+        $this->setDetail(self::FIELD_SUB_CLIENT, $id);
+        $this->setDetail(self::FIELD_DELETE_ON, $date);
+        $this->setDetail(self::FIELD_ZONE_LIMIT, $zones);
+        foreach (['option1', 'option2', 'option3'] as $field) {
+            $this->setDetail($field, '');
+        }
+        $this->addInfo("PanelDNS: the fields were moved. Reload this service and check them: PanelDNS Sub-client ID {$id}, "
+            . "Zone Limit Override {$zones}" . ($date !== '' ? ", Deletion Date {$date}" : '') . '. If they were not saved, enter them by hand.');
+        return true;
+    }
+
+    // ── Staff actions ─────────────────────────────────────────────────────────
+
+    /** Send the welcome email again. */
     public function resendWelcome(): bool
     {
-        if (!$this->api) {
-            $this->addError('PanelDNS: server connection not initialised.');
-            return false;
-        }
-
-        $id = $this->subClientId();
-        if ($id <= 0) {
-            $this->addError('PanelDNS: service not provisioned — cannot send welcome email.');
-            return false;
-        }
-
-        $sso = $this->api->mintSubClientSsoToken($id);
-        if (self::isSsoRefusedPlatformAdmin($sso)) {
-            $this->addError('PanelDNS refused to issue a login link: the account linked to this service is a '
-                . 'PanelDNS platform administrator, and PanelDNS never issues single sign-on for those. '
-                . "Check the PanelDNS Sub-client ID on this service (#{$id}).");
-            return false;
-        }
-        // WELCOME-NOLINK-01: one mint (it used to mint here and again in sendWelcomeEmail()),
-        // and a failed mint still sends the email, without the link.
-        $withLink = $this->sendWelcomeEmail($id, $sso);
-        $email    = $this->client_data['email'] ?? '';
-        if ($withLink) {
-            $this->addInfo("PanelDNS: welcome email resent to {$email}.");
-        } else {
-            $this->addInfo("PanelDNS: welcome email resent to {$email} without a login link: PanelDNS could not "
-                . 'issue one (see the error log). It tells the customer to sign in from the client area or use '
-                . 'Forgot password on the portal.');
-        }
-        return true;
+        return $this->run('Resend Welcome Email', function (): bool {
+            if ($this->subClientId() <= 0) {
+                return $this->staffFail('this service has no Sub-client ID yet, so the welcome email was not sent.');
+            }
+            $problem = $this->sendWelcomeEmail();
+            if ($problem !== null) {
+                return $this->staffFail('the welcome email was not sent: ' . $problem);
+            }
+            $this->addInfo('PanelDNS: the welcome email was handed to the mail server for '
+                . self::plain((string) ($this->client_data['email'] ?? '')) . '.');
+            return true;
+        });
     }
 
-    /**
-     * Fetch live sub-client summary and surface key metrics as an info message.
-     * Shown as an admin button ("Resync Status") on the service page.
-     * Bypasses the 60-second cache so the result is always live.
-     */
+    /** Read the account's status and counts from PanelDNS now, without the cache. */
     public function resyncStatus(): bool
     {
-        if (!$this->api) {
-            $this->addError('PanelDNS: server connection not initialised.');
-            return false;
-        }
-
-        $id = $this->subClientId();
-        if ($id <= 0) {
-            $this->addError('PanelDNS: no Sub-client ID found — cannot resync.');
-            return false;
-        }
-
-        $resp = $this->api->subClientSummary($id);
-        if (!$resp['ok']) {
-            $this->addError('PanelDNS: resync failed — see module activity log.');
-            return false;
-        }
-
-        $usage  = $resp['data']['usage']  ?? [];
-        $limits = $resp['data']['limits'] ?? [];
-        $zones  = (int) ($usage['zones']   ?? 0);
-        $recs   = (int) ($usage['records'] ?? 0);
-        $this->addInfo("PanelDNS: sub-client #{$id} — {$zones} zones, {$recs} records.");
-        return true;
+        return $this->run('Resync Status', function (): bool {
+            $id = $this->subClientId();
+            if ($id <= 0) {
+                return $this->staffFail('this service has no Sub-client ID, so there is nothing to read.');
+            }
+            $resp = $this->api->subClientSummary($id);
+            if (!$resp['ok']) {
+                return $this->staffError("could not read sub-client #{$id}", $resp);
+            }
+            $this->addInfo("PanelDNS: sub-client #{$id} is " . self::plain((string) ($resp['data']['sub_client']['status'] ?? 'unknown'))
+                . ', with ' . (int) ($resp['data']['usage']['zones'] ?? 0) . ' domains and '
+                . (int) ($resp['data']['usage']['records'] ?? 0) . ' records.');
+            return true;
+        });
     }
 
-    // ── Admin buttons (bulk / grace) ──────────────────────────────────────────
+    // ── HostBill's services ───────────────────────────────────────────────────
+
+    /** @return object|null HostBill's PDO connection (see the top of this file). */
+    protected function db(): ?object
+    {
+        $db = @$this->db;
+        return is_object($db) ? $db : null;
+    }
 
     /**
-     * BULK-SYNC-01: scan up to 200 active/suspended paneldns services on this
-     * server that have no sub_client_id, and provision a new sub-client for each.
+     * DB-01: services from hb_accounts, or null when they cannot be read.
      *
-     * SEC-LINK-01: this never links a service to an EXISTING sub-client. It used to
-     * search by the client's email and store the first exact match, which was an
-     * account takeover: HostBill does not verify client emails, so anyone could sign
-     * up with another customer's address, and the next Bulk Sync handed them that
-     * customer's sub-client (SSO and the embedded DNS manager both follow the
-     * stored ID). For each service without option1 (sub_client_id):
-     *   1. Search by email: GET /api/v1/sub-clients?search={email}&per_page=10.
-     *      An exact match is REPORTED to the admin as a candidate and skipped.
-     *      Nothing is stored.
-     *   2. Otherwise create via POST /api/v1/sub-clients and store the ID that
-     *      PanelDNS issued for that new sub-client.
-     *   3. If the create is refused because the email is taken (the search can
-     *      miss), report it as a candidate too.
-     * Linking a candidate is a manual admin step: confirm the customer owns that
-     * sub-client, then enter its ID in the service's PanelDNS Sub-client ID field.
+     * Only the table name, its `id` and `$this->db` are documented. The other names are those
+     * of the same details in HostBill's Admin API (https://api2.hostbillapp.com/
+     * getAccountDetails). A name that turns out to be different is missing here, and every
+     * caller treats a missing value as "not confirmed".
      *
-     * Because HostBill's ORM varies by version, we use the server_id stored on
-     * $this->account_details to scope the query.
+     * @return array<int, array{id:int, client_id:int, server_id:int, status:string, domain:string, terminated:string, fields:?array, raw:string}>|null
+     */
+    private function serviceRows(int $onlyId = 0): ?array
+    {
+        $db = $this->db();
+        if ($db === null) {
+            return null;
+        }
+        try {
+            $rows = [];
+            $last = 0;
+            do {
+                $query = $db->prepare($onlyId > 0
+                    ? 'SELECT * FROM hb_accounts WHERE id = ?'
+                    : 'SELECT * FROM hb_accounts WHERE id > ? ORDER BY id LIMIT 500');
+                if (!$query || !$query->execute([$onlyId > 0 ? $onlyId : $last])) {
+                    return null;
+                }
+                $page = $query->fetchAll(\PDO::FETCH_ASSOC);
+                foreach ($page as $row) {
+                    $id = (int) ($row['id'] ?? 0);
+                    if ($id <= $last) {
+                        return null;
+                    }
+                    $text      = static fn (string $key): string => is_scalar($row[$key] ?? null) ? trim((string) $row[$key]) : '';
+                    $rows[$id] = [
+                        'id'         => $id,
+                        'client_id'  => (int) $text('client_id'),
+                        'server_id'  => (int) $text('server_id'),
+                        'status'     => $text('status'),
+                        'domain'     => $text('domain'),
+                        'terminated' => substr($text('date_terminated'), 0, 10),
+                        'fields'     => array_key_exists('extra_details', $row) ? self::readFields($row['extra_details']) : null,
+                        'raw'        => $text('extra_details'),
+                    ];
+                    $last = $id;
+                }
+            } while ($onlyId === 0 && count($page) === 500);
+            return $rows;
+        } catch (\Throwable $e) {
+            $this->staffLog('hb_accounts could not be read: ' . get_class($e));
+            return null;
+        }
+    }
+
+    /**
+     * DB-01: a service's saved fields, field => text, or null when they cannot be understood.
+     * How HostBill stores them is not documented, so an array, JSON and PHP's own format are
+     * read, with plain values or {"value": …}. Never creates objects.
+     *
+     * @internal public for unit testing.
+     */
+    public static function readFields($saved): ?array
+    {
+        if ($saved === null || $saved === '') {
+            return [];
+        }
+        if (is_string($saved)) {
+            $text  = $saved;
+            $saved = json_decode($text, true);
+            if (!is_array($saved)) {
+                $saved = @unserialize($text, ['allowed_classes' => false]);
+            }
+        }
+        if (!is_array($saved)) {
+            return null;
+        }
+        $fields = [];
+        foreach ($saved as $key => $value) {
+            $value        = is_array($value) ? ($value['value'] ?? '') : $value;
+            $fields[$key] = is_scalar($value) ? trim((string) $value) : '';
+        }
+        return $fields;
+    }
+
+    /**
+     * DELETE-SAFE-01: the other services that use this account and are not terminated, or
+     * null when that cannot be established. $serviceId's own row must show the same account:
+     * that proves the fields were read correctly. The same number on another server can be
+     * another account or the same one, so it proves nothing either.
+     *
+     * @return int[]|null
+     */
+    private function liveServicesUsing(int $subClientId, int $serviceId): ?array
+    {
+        $rows = $this->serviceRows();
+        if ((int) ($rows[$serviceId]['fields'][self::FIELD_SUB_CLIENT] ?? 0) !== $subClientId) {
+            return null;
+        }
+        $live      = [];
+        $elsewhere = false;
+        foreach ($rows as $id => $row) {
+            if ($id === $serviceId || $row['status'] === 'Terminated') {
+                continue;
+            }
+            $fields = $row['fields'];
+            if ($fields === null) {
+                if ($row['server_id'] === $rows[$serviceId]['server_id'] || str_contains($row['raw'], (string) $subClientId)) {
+                    return null;
+                }
+                continue;
+            }
+            $field = self::looksOld($fields) ? 'option1' : self::FIELD_SUB_CLIENT;
+            if ((int) ($fields[$field] ?? 0) === $subClientId) {
+                if ($row['server_id'] !== $rows[$serviceId]['server_id']) {
+                    $elsewhere = true;
+                } else {
+                    $live[] = $id;
+                }
+            }
+        }
+        return $live === [] && $elsewhere ? null : $live;
+    }
+
+    /**
+     * Save fields of ANOTHER service than the one HostBill loaded. True only when saved.
+     *
+     * HostBill's public documentation shows no way to do that, so this saves nothing and
+     * says so. TO CONNECT: the developer guide's method for changing an account's details.
+     */
+    protected function saveServiceFields(int $serviceId, array $changes): bool
+    {
+        return false;
+    }
+
+    /**
+     * The product settings, order choices and client of ANOTHER service, or null.
+     *
+     * Not in HostBill's public documentation either. TO CONNECT: how a module reads another
+     * account's product options, account_config and client.
+     *
+     * @return array{options: array, account_config: mixed, client: array}|null
+     */
+    protected function serviceContext(array $row): ?array
+    {
+        return null;
+    }
+
+    /**
+     * BULK-SYNC-01: find the services on this server without a PanelDNS account, and set up
+     * a new account for each when the module can read that service's own settings.
+     *
+     * SEC-LINK-01: never links a service to an existing account, and never looks one up by
+     * email. PanelDNS refuses an email it already has; staff are then told.
+     * BULK-LIMITS-01 (2.6.0): each service gets its own limits, order choices and name; if
+     * they cannot be read, it is listed for staff to run Create on.
      */
     public function bulkSync(): bool
     {
-        if (!$this->api) {
-            $this->addError('PanelDNS: server connection not initialised.');
-            return false;
-        }
-
-        // BULK-SYNC-02: query HostBill services for this server that have no
-        // sub_client_id stored (option1 is null/empty).
-        // HostBill stores per-account module data in the `settings` table or
-        // a dedicated accounts table depending on version. We use a raw DB query
-        // against the common `tbl_accounts` / `accounts` pattern; adjust the
-        // table name if your HostBill version differs.
-        $created    = 0;
-        $errors     = 0;
-        $candidates = []; // list<array{account_id: int, email: string, sub_client_id: int}>
-        $legalVersion = null;
-
-        try {
-            // Attempt HostBill DB access via the App::get('db') singleton or
-            // fall back to a direct PDO/MySQLi query using HostBill constants.
-            $db      = null;
-            $rows    = [];
-
-            if (class_exists('App') && method_exists('App', 'get')) {
-                /** @var \DB $db */
-                $db = \App::get('db');
+        return $this->run('Bulk Sync', function (): bool {
+            $serverId = (int) ($this->account_details['server_id'] ?? 0);
+            $rows     = $serverId > 0 ? $this->serviceRows() : null;
+            if ($rows === null) {
+                return $this->staffFail('Bulk Sync could not read HostBill\'s services, so nothing was checked or changed.');
             }
 
-            if ($db !== null) {
-                // HostBill DB wrapper: select up to 200 active/suspended services
-                // on this server where the module option storing sub_client_id is empty.
-                // Table: accounts; columns: id, client_id, status, option1, server_id.
-                $serverId = (int) ($this->account_details['server_id'] ?? 0);
-                $db->query(
-                    "SELECT a.id, a.client_id, a.status, a.option1, c.email
-                     FROM accounts a
-                     JOIN clients c ON c.id = a.client_id
-                     WHERE a.server_id = ?
-                       AND a.status IN ('Active','Suspended')
-                       AND (a.option1 IS NULL OR a.option1 = '')
-                     LIMIT 200",
-                    [$serverId]
-                );
-                $rows = $db->fetchAll();
-            }
-        } catch (\Throwable $e) {
-            // DB access failed — log and continue with empty rows rather than
-            // raising a fatal error visible to the end user.
-            error_log('[paneldns-hostbill] bulkSync DB query failed: ' . get_class($e) . ': ' . $e->getMessage());
-        }
-
-        foreach ($rows as $row) {
-            $accountId = (int) ($row['id'] ?? 0);
-            $email     = trim((string) ($row['email'] ?? ''));
-            if ($accountId <= 0 || $email === '') {
-                $errors++;
-                continue;
-            }
-
-            try {
-                // Step 1 (SEC-LINK-01): an existing sub-client with this email is a
-                // candidate for the admin to verify. Report it; never store its ID.
-                $candidateId = $this->findSubClientIdByExactEmail($email);
-                if ($candidateId > 0) {
-                    $candidates[] = ['account_id' => $accountId, 'email' => $email, 'sub_client_id' => $candidateId];
+            $found   = 0;
+            $created = 0;
+            $byHand  = []; // service ID => what to do
+            $stop    = null;
+            foreach ($rows as $id => $row) {
+                if ($row['server_id'] !== $serverId || !in_array($row['status'], ['Active', 'Suspended'], true)) {
                     continue;
                 }
-
-                // Step 2: create a new sub-client. The ID stored is the one PanelDNS
-                // issued for the sub-client created right here, never one looked up.
-                $name = trim((string) ($row['name'] ?? $email));
-                if ($name === '') $name = $email;
-
-                $payload = [
-                    'name'               => $name,
-                    'email'              => $email,
-                    'password'           => bin2hex(random_bytes(12)),
-                    'zone_limit'         => $this->resolveZoneLimit(),
-                    'max_records'        => $this->resolveMaxRecords(),
-                    'status'             => strtolower((string) ($row['status'] ?? 'active')) === 'suspended' ? 'suspended' : 'active',
-                    'terms_acknowledged' => true,
-                ];
-
-                if ($legalVersion === null) {
-                    $legalResp    = $this->api->getResellerLegalVersion();
-                    $legalVersion = ($legalResp['ok'] ?? false) ? (string) ($legalResp['data']['version'] ?? '') : '';
+                $fields = $row['fields'];
+                if ((int) ($fields[self::FIELD_SUB_CLIENT] ?? 0) > 0) {
+                    continue;
                 }
-                if ($legalVersion !== '') {
-                    $payload['terms_version'] = $legalVersion;
+                $found++;
+                if ($fields === null || !array_key_exists(self::FIELD_SUB_CLIENT, $fields)) {
+                    $byHand[$id] = 'its fields could not be read; check its Sub-client ID';
+                    continue;
+                }
+                if (self::looksOld($fields)) {
+                    $byHand[$id] = 'its fields still have the old order; move them first';
+                    continue;
+                }
+                $context = $this->serviceContext($row);
+                if ($stop !== null || $context === null || trim((string) ($context['client']['email'] ?? '')) === '') {
+                    $byHand[$id] = $stop ?? 'run Create on it';
+                    continue;
+                }
+                if ($err = PanelDnsLicenceCheckHb::gateOrError($this->api, PanelDnsLicenceCheckHb::REQUIRED_MODULE_RESELLER)) {
+                    $this->addError(self::plain($err));
+                    return false;
                 }
 
-                $create = $this->api->createSubClient($payload);
-                if ($create['ok'] && ($newId = (int) ($create['data']['id'] ?? 0)) > 0) {
-                    $this->bulkSyncSaveOption1($accountId, $newId);
-                    $created++;
-                } elseif (self::isEmailConflict($create)) {
-                    // Step 3: the search missed an existing account (it is a LIKE
-                    // search capped at 10 rows). Same rule: report, do not link.
-                    $candidates[] = ['account_id' => $accountId, 'email' => $email, 'sub_client_id' => 0];
-                } else {
-                    $errors++;
-                }
-            } catch (\Throwable $e) {
-                error_log('[paneldns-hostbill] bulkSync per-row error for account #' . $accountId . ': ' . get_class($e));
-                $errors++;
-            }
-        }
-
-        $total = count($rows);
-        $this->addInfo(
-            "PanelDNS Bulk Sync: scanned {$total} unlinked service(s) — "
-            . "created {$created}, needs manual review " . count($candidates) . ", errors {$errors}. "
-            . 'No service is ever linked to an existing sub-client automatically.'
-        );
-
-        if ($candidates !== []) {
-            $this->addInfo(self::bulkSyncCandidateReport($candidates));
-            foreach ($candidates as $c) {
-                error_log('[paneldns-hostbill] bulkSync: account #' . $c['account_id']
-                    . ' left unlinked; its client email matches an existing PanelDNS account'
-                    . ($c['sub_client_id'] > 0 ? ' (sub-client #' . $c['sub_client_id'] . ')' : '')
-                    . '. Admin must verify ownership and link manually.');
-            }
-        }
-        return true;
-    }
-
-    /**
-     * SEC-LINK-01: return the ID of a sub-client whose email exactly matches
-     * (case-insensitive), or 0 when there is none or the lookup fails.
-     *
-     * For REPORTING ONLY. The caller must never store this ID against a service:
-     * a client-entered email is not proof of ownership. A failed lookup returns 0,
-     * which is safe because the follow-up create is refused for a taken email.
-     */
-    private function findSubClientIdByExactEmail(string $email): int
-    {
-        $search = $this->api->searchSubClients($email);
-        if (!$search['ok'] || empty($search['data']) || !is_array($search['data'])) {
-            return 0;
-        }
-        foreach ($search['data'] as $sc) {
-            if (is_array($sc) && strcasecmp((string) ($sc['email'] ?? ''), $email) === 0) {
-                return (int) ($sc['id'] ?? 0);
-            }
-        }
-        return 0;
-    }
-
-    /**
-     * SEC-LINK-01: admin-facing report of services Bulk Sync left unlinked because
-     * their client email matches an existing PanelDNS account. Capped at 20 lines.
-     *
-     * @param list<array{account_id: int, email: string, sub_client_id: int}> $candidates
-     */
-    private static function bulkSyncCandidateReport(array $candidates): string
-    {
-        $lines = [];
-        foreach (array_slice($candidates, 0, 20) as $c) {
-            $lines[] = 'service #' . (int) $c['account_id']
-                . ' (' . htmlspecialchars((string) $c['email'], ENT_QUOTES, 'UTF-8') . ')'
-                . ((int) $c['sub_client_id'] > 0 ? ' matches sub-client #' . (int) $c['sub_client_id'] : ' matches an existing account');
-        }
-        $more = count($candidates) - count($lines);
-        if ($more > 0) {
-            $lines[] = "… and {$more} more (see the server error log)";
-        }
-
-        return 'PanelDNS Bulk Sync: ' . count($candidates) . ' service(s) were NOT linked because their client '
-            . 'email already belongs to a PanelDNS account. HostBill does not verify client email addresses, '
-            . 'so a matching email does not prove the customer owns that account. Verify ownership, then enter '
-            . 'the Sub-client ID on each service by hand, or change the client email and re-run: '
-            . implode('; ', $lines) . '.';
-    }
-
-    /**
-     * BULK-SYNC-03: persist the sub_client_id (option1) for a service row.
-     * Uses HostBill's DB wrapper when available; falls through to a raw UPDATE.
-     */
-    private function bulkSyncSaveOption1(int $accountId, int $subClientId): void
-    {
-        try {
-            if (class_exists('App') && method_exists('App', 'get')) {
-                $db = \App::get('db');
-                $db->query(
-                    'UPDATE accounts SET option1 = ? WHERE id = ?',
-                    [(string) $subClientId, $accountId]
+                [$newId, , $resp] = $this->createSubClient(
+                    $context['client'],
+                    self::limitsFrom($context['options'] ?? [], $fields, $context['account_config'] ?? null),
+                    $row['status'] === 'Suspended' ? 'suspended' : 'active',
+                    ''
                 );
+                if ($newId <= 0) {
+                    $byHand[$id] = self::isEmailConflict($resp)
+                        ? 'PanelDNS already has an account with its client\'s email. Check who owns it before you enter its ID'
+                        : 'not created: ' . self::plain((string) $resp['error']);
+                    if (in_array((int) $resp['status'], [0, 401, 403, 429], true)) {
+                        $stop = 'not tried, because PanelDNS stopped answering';
+                    }
+                } elseif ($this->saveServiceFields($id, [self::FIELD_SUB_CLIENT => (string) $newId])) {
+                    $created++;
+                } else {
+                    $byHand[$id] = "sub-client #{$newId} was created for it, but could not be saved: enter {$newId} as its Sub-client ID";
+                    $stop        = 'run Create on it';
+                }
             }
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] bulkSyncSaveOption1 failed for account #' . $accountId . ': ' . get_class($e));
-        }
+
+            $this->addInfo("PanelDNS Bulk Sync: {$found} service(s) without a PanelDNS account; {$created} set up, "
+                . count($byHand) . ' for you to do by hand. No service is ever linked to an existing account automatically.');
+            if ($byHand !== []) {
+                $lines = [];
+                foreach (array_slice($byHand, 0, 30, true) as $id => $todo) {
+                    $lines[] = "service #{$id}: {$todo}";
+                }
+                $more = count($byHand) - count($lines);
+                $this->addInfo('PanelDNS Bulk Sync, by hand: ' . implode('; ', $lines) . ($more > 0 ? "; and {$more} more" : '') . '.');
+            }
+            return true;
+        });
     }
 
-    /**
-     * GRACE-02: process expired grace periods — hard-delete sub-clients whose
-     * grace_period_deadline (details option2) has passed. Can be triggered
-     * manually via the admin button or wired into HostBill Task Scheduler to
-     * run nightly alongside driftSync().
-     *
-     * Mirrors PanelDnsResellerHooks::processExpiredGracePeriods() in the WHMCS module.
-     *
-     * Queries HostBill DB for Terminated services on this server where option2
-     * (grace deadline) is non-empty and the deadline date <= today. For each:
-     *   1. DELETE /api/v1/sub-clients/{id}
-     *   2. Clear option2 (deadline) so the row is not reprocessed.
-     */
+    /** Delete the accounts whose grace period is over. */
     public function processGraceExpiry(): bool
     {
-        if (!$this->api) {
-            $this->addError('PanelDNS: server connection not initialised.');
-            return false;
-        }
-
-        $today    = date('Y-m-d');
-        $deleted  = 0;
-        $errors   = 0;
-        $rows     = [];
-
-        try {
-            if (class_exists('App') && method_exists('App', 'get')) {
-                $db       = \App::get('db');
-                $serverId = (int) ($this->account_details['server_id'] ?? 0);
-                $db->query(
-                    "SELECT id, option1, option2
-                     FROM accounts
-                     WHERE server_id = ?
-                       AND status = 'Terminated'
-                       AND option2 IS NOT NULL
-                       AND option2 != ''
-                       AND option2 <= ?
-                     LIMIT 200",
-                    [$serverId, $today]
-                );
-                $rows = $db->fetchAll();
+        return $this->run('Process Grace Expiry', function (): bool {
+            $result = $this->expireGrace((int) ($this->account_details['server_id'] ?? 0));
+            if ($result === null) {
+                return $this->staffFail('HostBill\'s services or PanelDNS\'s accounts could not be read, so nothing was deleted.');
             }
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] processGraceExpiry DB query failed: ' . get_class($e));
+            $this->addInfo("PanelDNS Grace Expiry: {$result['due']} due, {$result['deleted']} deleted, {$result['kept']} kept.");
+            if ($result['notes'] !== []) {
+                $this->addInfo('PanelDNS Grace Expiry: ' . implode(' ', array_slice($result['notes'], 0, 30)));
+            }
+            return true;
+        });
+    }
+
+    /** Most accounts one run deletes: each one reads the services again. */
+    const GRACE_PER_RUN = 50;
+
+    /**
+     * GRACE-02 / DELETE-SAFE-01: delete the accounts of terminated services on one server
+     * whose deletion date has come.
+     *
+     * Just before each deletion the service is read again: it must still be terminated, still
+     * on this server and still linked to the account, its date must have come and belong to
+     * this termination, and no live service may use the account. Anything that cannot be
+     * confirmed is kept.
+     *
+     * @return array{due:int, deleted:int, kept:int, notes:string[]}|null null: nothing could be read
+     */
+    private function expireGrace(int $serverId): ?array
+    {
+        $rows = $serverId > 0 ? $this->serviceRows() : null;
+        $due  = [];
+        foreach ($rows ?? [] as $id => $row) {
+            if ($row['server_id'] === $serverId && $this->isDue($row)) {
+                $due[] = $id;
+            }
+        }
+        // Old services keep their number and date when they cannot be cleared, so ask PanelDNS
+        // which accounts still exist instead of deleting them again every day.
+        $known  = $rows === null ? null : ($due === [] ? [] : $this->subClientStatuses());
+        if ($known === null) {
+            return null;
         }
 
-        foreach ($rows as $row) {
-            $accountId   = (int) ($row['id']      ?? 0);
-            $subClientId = (int) ($row['option1'] ?? 0);
-            $deadline    = (string) ($row['option2'] ?? '');
-
-            // Safety: skip rows where deadline hasn't arrived yet (belt-and-braces
-            // in case the DB comparison above included tomorrow by time-zone skew).
-            if ($deadline > $today) continue;
-
-            if ($subClientId <= 0) {
-                // No sub-client to delete; just clear the deadline.
-                $this->graceClearOption2($accountId);
+        $result = ['due' => 0, 'deleted' => 0, 'kept' => 0, 'notes' => []];
+        foreach ($due as $id) {
+            $row         = $this->serviceRows($id)[$id] ?? null;
+            $subClientId = (int) ($row['fields'][self::FIELD_SUB_CLIENT] ?? 0);
+            if ($row !== null && !isset($known[$subClientId])) {
                 continue;
             }
+            if ($result['due'] >= self::GRACE_PER_RUN) {
+                $result['notes'][] = 'The rest is left for the next run.';
+                break;
+            }
+            $result['due']++;
 
-            try {
-                $resp = $this->api->deleteSubClient($subClientId);
-                if ($resp['ok'] || ($resp['status'] ?? 0) === 404) {
-                    // 404 = already gone — treat as success.
-                    $this->graceClearOption2($accountId);
-                    $deleted++;
-                } else {
-                    error_log('[paneldns-hostbill] processGraceExpiry: delete sub-client #' . $subClientId
-                        . ' failed for account #' . $accountId);
-                    $errors++;
+            $why = null;
+            if ($row === null || $row['server_id'] !== $serverId || !$this->isDue($row)) {
+                $why = 'it changed while this was running';
+            } elseif (preg_match('/^[1-9]\d{3}-\d{2}-\d{2}$/D', $row['terminated']) !== 1) {
+                $why = 'the date it was terminated could not be read';
+            } elseif ($row['fields'][self::FIELD_DELETE_ON] < $row['terminated']) {
+                $why = 'its deletion date is from an earlier termination';
+            } else {
+                $others = $this->liveServicesUsing($subClientId, $id);
+                if ($others === null) {
+                    $why = 'the module could not check whether another service uses the account';
+                } elseif ($others !== []) {
+                    $why = 'service #' . implode(', #', $others) . ' uses the account too';
                 }
-            } catch (\Throwable $e) {
-                error_log('[paneldns-hostbill] processGraceExpiry exception for account #' . $accountId . ': ' . get_class($e));
-                $errors++;
+            }
+
+            if ($why === null) {
+                $resp = $this->api->deleteSubClient($subClientId);
+                if ($resp['ok']) {
+                    $result['deleted']++;
+                    $this->saveServiceFields($id, [self::FIELD_SUB_CLIENT => '', self::FIELD_DELETE_ON => '']);
+                    continue;
+                }
+                $why = 'PanelDNS refused: ' . self::plain((string) $resp['error']);
+            }
+            $result['kept']++;
+            $result['notes'][] = "Service #{$id}: sub-client #{$subClientId} was kept, because {$why}.";
+        }
+        return $result;
+    }
+
+    /** A terminated service with an account and a deletion date that has come. */
+    private function isDue(array $row): bool
+    {
+        $date = (string) ($row['fields'][self::FIELD_DELETE_ON] ?? '');
+        return $row['status'] === 'Terminated'
+            && (int) ($row['fields'][self::FIELD_SUB_CLIENT] ?? 0) > 0
+            && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date) === 1
+            && $date <= date('Y-m-d');
+    }
+
+    /** @return array<int, string>|null account ID => status, or null when the list is not complete */
+    private function subClientStatuses(): ?array
+    {
+        $list = $this->api->getAllPages('/api/v1/sub-clients');
+        if (!$list['ok'] || $list['truncated']) {
+            return null;
+        }
+        $statuses = [];
+        foreach ($list['data'] as $account) {
+            $statuses[(int) ($account['id'] ?? 0)] = strtolower((string) ($account['status'] ?? ''));
+        }
+        unset($statuses[0]);
+        return $statuses;
+    }
+
+    /**
+     * Compare the status of each service with its PanelDNS account. Changes nothing.
+     *
+     * Takes the services from $this->options['drift_sync_map'] ([['sub_client_id' => 123,
+     * 'status' => 'Active'], …]) when that is set, else from HostBill's table.
+     *
+     * @return array{checked:int, mismatched:list<array{sub_client_id:int, hb_status:string, pdns_status:string}>, missing:int[], error:?string}
+     */
+    public function driftSync(): array
+    {
+        $result = ['checked' => 0, 'mismatched' => [], 'missing' => [], 'error' => null];
+        $map    = $this->options['drift_sync_map'] ?? null;
+        if (!is_array($map)) {
+            $serverId = (int) ($this->account_details['server_id'] ?? 0);
+            $rows     = $serverId > 0 ? $this->serviceRows() : null;
+            if ($rows === null) {
+                return ['error' => 'HostBill\'s services could not be read.'] + $result;
+            }
+            $map = [];
+            foreach ($rows as $row) {
+                if ($row['server_id'] === $serverId) {
+                    $map[] = ['sub_client_id' => $row['fields'][self::FIELD_SUB_CLIENT] ?? 0, 'status' => $row['status']];
+                }
             }
         }
 
-        $this->addInfo(
-            'PanelDNS Grace Expiry: scanned ' . count($rows) . ' expired account(s) — '
-            . "deleted {$deleted}, errors {$errors}."
-        );
+        $wanted = [];
+        foreach ($map as $entry) {
+            $id     = (int) ($entry['sub_client_id'] ?? 0);
+            $status = strtolower(trim((string) ($entry['status'] ?? '')));
+            if ($id > 0 && in_array($status, ['active', 'suspended'], true)) {
+                $wanted[] = [$id, $status];
+            }
+        }
+        if ($wanted === []) {
+            return $result;
+        }
+
+        $known = $this->api ? $this->subClientStatuses() : null;
+        if ($known === null) {
+            return ['error' => 'PanelDNS\'s accounts could not be read.'] + $result;
+        }
+        foreach ($wanted as [$id, $status]) {
+            $result['checked']++;
+            if (!isset($known[$id])) {
+                $result['missing'][] = $id;
+            } elseif (in_array($known[$id], ['active', 'suspended'], true) && $known[$id] !== $status) {
+                $result['mismatched'][] = ['sub_client_id' => $id, 'hb_status' => $status, 'pdns_status' => $known[$id]];
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * DAILY-01: everything that has to happen once a day for one server: delete accounts
+     * whose grace period is over, compare statuses, and look at the API token.
+     *
+     * Returns the lines to show or log. TO CONNECT: HostBill's way to run a module's daily
+     * task, with connect() called and server_id in $this->account_details.
+     *
+     * @return string[]
+     */
+    public function dailyJob(): array
+    {
+        if (!$this->api) {
+            return ['No connection: ' . ($this->connectProblem ?? 'not set up.')];
+        }
+        $lines = [];
+
+        $grace   = $this->expireGrace((int) ($this->account_details['server_id'] ?? 0));
+        $lines[] = $grace === null
+            ? 'Delayed deletion: HostBill\'s services or PanelDNS\'s accounts could not be read, so nothing was deleted.'
+            : "Delayed deletion: {$grace['due']} due, {$grace['deleted']} deleted, {$grace['kept']} kept.";
+        array_push($lines, ...($grace['notes'] ?? []));
+
+        $drift   = $this->driftSync();
+        $lines[] = $drift['error'] !== null
+            ? 'Status check: ' . $drift['error']
+            : "Status check: {$drift['checked']} checked, " . count($drift['mismatched']) . ' different, ' . count($drift['missing']) . ' not found in PanelDNS.';
+        foreach ($drift['mismatched'] as $d) {
+            $lines[] = "Sub-client #{$d['sub_client_id']} is {$d['pdns_status']} in PanelDNS but {$d['hb_status']} in HostBill. Change whichever is wrong.";
+        }
+
+        $setup = $this->setupReport();
+        return array_merge($lines, $setup['problems'], array_map('ucfirst', $setup['notes']));
+    }
+
+    // ── Domains and clients ───────────────────────────────────────────────────
+
+    /**
+     * DOMAIN-01: add the domain on the service itself, at Create. Returns what happened.
+     *
+     * DOMAIN-OWN-01 (2.6.0): the customer typed that name in the order, so it is added only
+     * when it is one of the client's own active domains, or the product allows others.
+     */
+    private function addServiceDomain(string $typed): string
+    {
+        $domain = self::cleanDomain($typed);
+        $shown  = self::plain($domain ?? $typed);
+        if ($domain === null) {
+            return "{$shown} was not added: it is not a valid domain name.";
+        }
+        if (!$this->optionOn('option14')) {
+            $own = $this->ownDomains();
+            if ($own === null) {
+                return "{$shown} was not added: the module could not check that the client owns it. Add it in PanelDNS,"
+                    . ' or allow other domains on the product.';
+            }
+            if (!in_array($domain, $own, true)) {
+                return "{$shown} was not added: it is not an active domain of this client.";
+            }
+        }
+        return $this->addZoneForStaff($domain);
+    }
+
+    private function addZoneForStaff(string $domain): string
+    {
+        $resp = $this->createZone($domain);
+        if (!$resp['ok']) {
+            return "{$domain} was not added: " . self::plain((string) $resp['error']);
+        }
+        if (!$resp['live']) {
+            return "{$domain} was added but is on NO DNS server, so it does not work yet. Choose a default DNS server in PanelDNS, or enter a DNS Server ID on the product.";
+        }
+        return "{$domain} was added." . ($resp['record_problems'] !== []
+            ? ' Not all "Records for New Domains" were: ' . self::plain(implode('; ', $resp['record_problems'])) . '.' : '');
+    }
+
+    /**
+     * A domain of client $clientId was registered or its transfer finished: add it, when the
+     * product says so. Returns what happened, or null for nothing.
+     *
+     * TO CONNECT: HostBill's after_domainregister and after_domaintransfer hooks give the
+     * domain's `id` and `name` (https://hooks.hostbillapp.com/domains/after_domainregister.html).
+     * The hook has to find the domain's client and that client's DNS service, and load this
+     * module for it.
+     */
+    public function domainReady(string $domain, int $clientId): ?string
+    {
+        $domain = self::cleanDomain($domain);
+        if ($domain === null || !$this->optionOn('option9') || !$this->isLiveServiceOf($clientId)) {
+            return null;
+        }
+        return $this->addZoneForStaff($domain);
+    }
+
+    /**
+     * A domain of client $clientId expired, or was cancelled or deleted: remove it from DNS,
+     * when the product says so. True when it is gone. Kept when the client still has it as an
+     * active domain, or when that cannot be checked.
+     *
+     * TO CONNECT: after_domainexpire, after_domaindelete and the like, as for domainReady().
+     */
+    public function domainGone(string $domain, int $clientId): bool
+    {
+        $domain = self::cleanDomain($domain);
+        if ($domain === null || !$this->optionOn('option10') || !$this->isLiveServiceOf($clientId)) {
+            return false;
+        }
+        $own = $this->ownDomains();
+        if ($own === null || in_array($domain, $own, true)) {
+            $this->staffLog("{$domain} was kept: " . ($own === null ? 'the client\'s domains could not be read' : 'it is still an active domain of the client'));
+            return false;
+        }
+        return $this->deleteZoneByName($domain);
+    }
+
+    private function isLiveServiceOf(int $clientId): bool
+    {
+        return $this->api !== null && $this->subClientId() > 0 && $clientId > 0 && $clientId === $this->clientId()
+            && $this->serviceIsActive();
+    }
+
+    /** NOT CONFIRMED as something HostBill calls: the service's own domain is gone. Never fails. */
+    public function terminateDomain(): bool
+    {
+        $this->domainGone($this->serviceDomain(), $this->clientId());
         return true;
     }
 
     /**
-     * GRACE-03: clear the grace period deadline (option2) after successful deletion.
+     * Add a domain to this service's account, with the product's records.
+     *
+     * ZONE-SERVER-01 (2.6.0): 'live' is false when PanelDNS put it on no DNS server: then
+     * nothing answers for it, although its status is "active".
      */
-    private function graceClearOption2(int $accountId): void
+    private function createZone(string $domain): array
     {
-        try {
-            if (class_exists('App') && method_exists('App', 'get')) {
-                $db = \App::get('db');
-                $db->query("UPDATE accounts SET option2 = '' WHERE id = ?", [$accountId]);
-            }
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] graceClearOption2 failed for account #' . $accountId . ': ' . get_class($e));
+        $body   = ['name' => $domain, 'sub_client_id' => $this->subClientId()];
+        $server = $this->option('option12');
+        if (preg_match('/^[1-9]\d{0,9}$/D', $server) === 1) {
+            $body['provider_id'] = (int) $server;
+        } elseif ($server !== '' && $server !== '0') {
+            $this->staffLog('the product\'s DNS Server ID is not a number, so PanelDNS\'s default is used');
         }
+
+        $resp = $this->api->post('/api/v1/zones', $body);
+        $resp['live']            = $resp['ok'] && !self::zoneIsOnNoServer(is_array($resp['data']) ? $resp['data'] : []);
+        $resp['record_problems'] = [];
+        if ($resp['live'] && (int) ($resp['data']['id'] ?? 0) > 0) {
+            $resp['record_problems'] = $this->addDefaultRecords((int) $resp['data']['id'], $domain);
+        }
+        if ($resp['ok'] && !$resp['live']) {
+            $this->staffLog("{$domain} (service #" . $this->serviceId() . ') is on no DNS server: set a default server in PanelDNS or a DNS Server ID on the product');
+        }
+        if ($resp['record_problems'] !== []) {
+            $this->staffLog("{$domain} (service #" . $this->serviceId() . '): not all "Records for New Domains" were added: '
+                . implode('; ', $resp['record_problems']));
+        }
+        return $resp;
     }
 
-    // ── SSO ───────────────────────────────────────────────────────────────────
+    /** An older PanelDNS that leaves provider_id out says nothing either way. */
+    private static function zoneIsOnNoServer(array $zone): bool
+    {
+        return array_key_exists('provider_id', $zone) && $zone['provider_id'] === null
+            && ($zone['kind'] ?? 'primary') !== 'secondary';
+    }
+
+    /** DEFAULT-RECORDS-01: more records than this are ignored (one API call each). */
+    const DEFAULT_RECORDS_MAX = 20;
 
     /**
-     * Called by HostBill when the client clicks the SSO login link.
-     * Mints a 60-second SSO token, validates the returned URL, then redirects.
+     * DEFAULT-RECORDS-01 (2.6.0): read the product's "Records for New Domains": "name type
+     * value" each, separated by | or a new line. MX and SRV values start with the priority;
+     * @ in a host name is the domain itself.
+     *
+     * @return array{records: list<array<string,mixed>>, errors: list<string>}
+     * @internal public for unit testing.
      */
-    public function ssoLogin(): void
+    public static function parseDefaultRecords(string $text, string $domain): array
+    {
+        $records = [];
+        $errors  = [];
+        foreach (preg_split('/\r\n|\r|\n|\|/', html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8')) ?: [] as $i => $line) {
+            $line = trim($line);
+            if ($line === '' || $line[0] === '#') {
+                continue;
+            }
+            if (count($records) >= self::DEFAULT_RECORDS_MAX) {
+                $errors[] = 'only the first ' . self::DEFAULT_RECORDS_MAX . ' are used';
+                break;
+            }
+            $parts = preg_split('/\s+/', $line, 3) ?: [];
+            $type  = strtoupper($parts[1] ?? '');
+            $value = $parts[2] ?? '';
+            if ($value === '' || !in_array($type, ['A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'CAA'], true)) {
+                $errors[] = 'number ' . ($i + 1) . ' is not "name type value"';
+                continue;
+            }
+            $in = ['name' => $parts[0], 'type' => $type, 'content' => $value, 'ttl' => 3600];
+            if (in_array($type, self::PRIORITY_TYPES, true)) {
+                [$in['priority'], $in['content']] = (preg_split('/\s+/', $value, 2) ?: []) + ['', ''];
+            }
+            if (in_array($type, ['CNAME', 'MX', 'NS', 'SRV'], true)) {
+                $in['content'] = (string) preg_replace('/(^|[.\s])@$/', '${1}' . $domain, $in['content']);
+            }
+            try {
+                $records[] = self::recordPayload($in);
+            } catch (\InvalidArgumentException $e) {
+                $errors[] = 'number ' . ($i + 1) . ': ' . $e->getMessage();
+            }
+        }
+        return ['records' => $records, 'errors' => $errors];
+    }
+
+    /** @return string[] what went wrong; the domain stays either way */
+    private function addDefaultRecords(int $zoneId, string $domain): array
+    {
+        $parsed   = self::parseDefaultRecords($this->option('option15'), $domain);
+        $problems = $parsed['errors'];
+        foreach ($parsed['records'] as $record) {
+            $resp = $this->api->post("/api/v1/zones/{$zoneId}/records", $record);
+            if ($resp['ok'] || $resp['reason'] === 'duplicate_record') {
+                continue;
+            }
+            $problems[] = "{$record['name']} {$record['type']}: " . $resp['error'];
+            if (in_array((int) $resp['status'], [0, 401, 403, 429], true)) {
+                $problems[] = 'the rest were not tried';
+                break;
+            }
+        }
+        return $problems;
+    }
+
+    /**
+     * ZONE-LOOKUP-01: delete this account's domain with exactly this name. `name` is
+     * PanelDNS's exact, case-insensitive match. True when it is gone.
+     */
+    private function deleteZoneByName(string $domain): bool
+    {
+        $id   = $this->subClientId();
+        $find = $id > 0 ? $this->api->get('/api/v1/zones', ['name' => $domain, 'sub_client_id' => $id]) : ['ok' => false, 'error' => 'no Sub-client ID'];
+        if (!$find['ok']) {
+            $this->staffLog("{$domain} was not removed: " . $find['error']);
+            return false;
+        }
+        foreach (is_array($find['data']) ? $find['data'] : [] as $zone) {
+            if (is_array($zone) && strtolower((string) ($zone['name'] ?? '')) === $domain && (int) ($zone['sub_client_id'] ?? 0) === $id) {
+                $resp = $this->api->delete('/api/v1/zones/' . (int) ($zone['id'] ?? 0));
+                if (!$resp['ok'] && (int) $resp['status'] !== 404) {
+                    $this->staffLog("{$domain} was not removed: " . $resp['error']);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /** A domain name in lower case and ASCII, or null when it is not one. */
+    private static function cleanDomain(string $name): ?string
+    {
+        $name = rtrim(trim($name), '.');
+        if (preg_match('/[^\x00-\x7F]/', $name) === 1 && function_exists('idn_to_ascii')) {
+            $name = (string) idn_to_ascii($name, IDNA_DEFAULT, INTL_IDNA_VARIANT_UTS46);
+        }
+        $name = strtolower($name);
+        return strlen($name) <= 253 && preg_match('/^[a-z0-9]([a-z0-9_-]|\.[a-z0-9_])*$/D', $name) === 1 ? $name : null;
+    }
+
+    /**
+     * The client's domains, as rows of HostBill's getClientDomains, or null when they cannot
+     * be read. https://api2.hostbillapp.com/ documents the call and that modules may use API
+     * calls internally, but not how, so this reads nothing. TO CONNECT: that call, every page.
+     *
+     * @return list<array<string,mixed>>|null
+     */
+    protected function clientDomainRows(int $clientId): ?array
+    {
+        return null;
+    }
+
+    /**
+     * DOMAIN-OWN-01: the client's own active domains. @return string[]|null
+     */
+    private function ownDomains(): ?array
+    {
+        $rows = $this->clientId() > 0 ? $this->clientDomainRows($this->clientId()) : null;
+        return $rows === null ? null : self::activeDomains($rows, $this->clientId());
+    }
+
+    /**
+     * Names from getClientDomains rows that belong to the client (`cid`) and are "Active",
+     * HostBill's status for a registered domain
+     * (https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/420282409/Domain+details).
+     *
+     * @return string[]
+     * @internal public for unit testing.
+     */
+    public static function activeDomains(array $rows, int $clientId): array
+    {
+        $names = [];
+        foreach ($rows as $row) {
+            if (is_array($row) && $clientId > 0 && (int) ($row['cid'] ?? 0) === $clientId && ($row['status'] ?? '') === 'Active') {
+                $names[] = self::cleanDomain((string) ($row['name'] ?? ''));
+            }
+        }
+        return array_values(array_unique(array_filter($names)));
+    }
+
+    /** NOT CONFIRMED as something HostBill calls: send the client's name to PanelDNS. Never fails. */
+    public function updateClient(): bool
+    {
+        $this->clientChanged($this->client_data);
+        return true;
+    }
+
+    /**
+     * CLIENT-SYNC-01: the client's details changed; send the new name to PanelDNS. The email
+     * is never sent: it is the sub-client's login, and HostBill does not verify it.
+     *
+     * TO CONNECT: HostBill's after_clientedit hook gives `new` with id, firstname, lastname,
+     * companyname and email (https://hooks.hostbillapp.com/clients/after_clientedit.html).
+     * The hook has to load this module for each of the client's DNS services.
+     */
+    public function clientChanged(array $new): bool
+    {
+        $id   = $this->subClientId();
+        $name = self::clientName($new);
+        if (!$this->api || $id <= 0 || $name === '' || (int) ($new['id'] ?? $this->clientId()) !== $this->clientId()) {
+            return false;
+        }
+        $resp = $this->api->patchSubClient($id, ['name' => $name]);
+        if (!$resp['ok']) {
+            $this->staffLog("the new client name was not saved for sub-client #{$id}: " . $resp['error']);
+        }
+        return $resp['ok'];
+    }
+
+    /** First and last name, else the company. */
+    private static function clientName(array $client): string
+    {
+        $text = static fn (string $key): string => is_scalar($client[$key] ?? null) ? trim((string) $client[$key]) : '';
+        $name = trim($text('firstname') . ' ' . $text('lastname'));
+        foreach (['companyname', 'company'] as $key) {
+            $name = $name !== '' ? $name : $text($key);
+        }
+        return mb_substr($name, 0, self::NAME_MAX, 'UTF-8');
+    }
+
+    /**
+     * LIST-ACCOUNTS-01: every sub-client, as rows for an account list. NOT CONFIRMED: the
+     * format HostBill's Import Accounts expects.
+     *
+     * SEC-LINK-01: the rows carry no Sub-client ID, so nothing here links a HostBill service
+     * to an existing sub-client.
+     *
+     * @return array<int, array{username: string, domain: string, plan: string, status: string}>
+     */
+    public function getAccounts(): array
     {
         if (!$this->api) {
-            echo $this->h('PanelDNS: server connection not initialised.');
-            exit();
+            return [];
+        }
+        $resp = $this->api->getAllPages('/api/v1/sub-clients');
+        // A failure part-way returns the rows read so far.
+        if (!$resp['ok'] || $resp['truncated']) {
+            $this->staffLog('the account list is not complete: ' . ($resp['error'] ?? 'more than ' . PanelDnsApiHb::MAX_PAGES . ' pages'));
         }
 
-        $id = $this->subClientId();
-        if ($id <= 0) {
-            echo $this->h('PanelDNS: service not provisioned.');
-            exit();
+        $accounts = [];
+        foreach ($resp['data'] as $sc) {
+            $accounts[] = [
+                'username' => (string) ($sc['email'] ?? ''),
+                'domain'   => (string) ($sc['name'] ?? ''),
+                'plan'     => (string) ($sc['zone_limit'] ?? ''),
+                'status'   => (string) ($sc['status'] ?? 'active'),
+            ];
         }
-
-        // SEC-SSO-01: mint by the stored, PanelDNS-issued sub-client ID only. No email
-        // or other client-controlled value ever chooses the identity logged in as.
-        $resp = $this->api->mintSubClientSsoToken($id);
-
-        if (self::isSsoRefusedPlatformAdmin($resp)) {
-            // The client is told only that SSO was refused; the reason goes to the log.
-            error_log('[paneldns-hostbill] ssoLogin refused for sub-client #' . $id
-                . ': PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin).');
-            echo $this->h(self::SSO_REFUSED_CLIENT_MESSAGE);
-            exit();
-        }
-
-        // SEC: validate returned URL scheme — prevents javascript:/data: injection.
-        if (
-            !$resp['ok']
-            || empty($resp['data']['login_url'])
-            || !str_starts_with((string) ($resp['data']['login_url'] ?? ''), 'https://')
-        ) {
-            // LOG-SSO-01: log SSO failures so admins can diagnose token minting errors
-            // without exposing details to the client. Mirrors logModuleCall() in WHMCS.
-            error_log('[paneldns-hostbill] ssoLogin failed for sub-client #' . $id
-                . ': ' . ($resp['error'] ?? 'invalid or missing login_url'));
-            echo $this->h('PanelDNS: could not generate portal login link. Please try again or contact support.');
-            exit();
-        }
-
-        $loginUrl = (string) $resp['data']['login_url'];
-        header('Location: ' . $loginUrl, true, 302);
-        exit();
+        return $accounts;
     }
 
-    // ── Usage / detail ────────────────────────────────────────────────────────
+    // ── Usage and details for staff ───────────────────────────────────────────
 
     /**
-     * Called by HostBill to populate usage graphs.
-     * Maps zones → disk and records → bandwidth (standard DNS module pattern).
+     * Domains as "disk" and records as "bandwidth". NOT CONFIRMED as something HostBill calls.
+     *
+     * RECORDS-LIMIT-01 (2.6.0): PanelDNS's record limit is per domain, so the total has no limit.
      *
      * @return array{disk: int, bandwidth: int, disk_limit: int, bandwidth_limit: int}
      */
     public function getUsage(): array
     {
-        $empty = ['disk' => 0, 'bandwidth' => 0, 'disk_limit' => 0, 'bandwidth_limit' => 0];
-
-        if (!$this->api) return $empty;
-
-        $id = $this->subClientId();
-        if ($id <= 0) return $empty;
-
-        $resp = $this->cachedSubClientSummary($id);
-        if (!$resp['ok']) return $empty;
-
-        $usage  = $resp['data']['usage']  ?? [];
-        $limits = $resp['data']['limits'] ?? [];
-
+        $id   = $this->subClientId();
+        $resp = $this->api && $id > 0 ? $this->cachedSubClientSummary($id) : ['ok' => false];
+        $data = $resp['ok'] ? $resp['data'] : [];
         return [
-            'disk'            => (int) ($usage['zones']   ?? 0),
-            'bandwidth'       => (int) ($usage['records'] ?? 0),
-            // 0 = unlimited in HostBill graph rendering.
-            'disk_limit'      => (int) ($limits['zones']  ?? 0),
-            'bandwidth_limit' => (int) ($limits['records'] ?? 0),
+            'disk'            => (int) ($data['usage']['zones']   ?? 0),
+            'bandwidth'       => (int) ($data['usage']['records'] ?? 0),
+            'disk_limit'      => (int) ($data['limits']['zones']  ?? 0),
+            'bandwidth_limit' => 0,
         ];
     }
 
     /**
-     * Called by HostBill to render extra info in the admin service view.
-     * Returns a self-contained HTML snippet; all values are escaped.
-     * Matches the adminServicesTabFields() detail panel in the WHMCS module.
+     * What staff should see about this service, label => text (not escaped).
      *
-     * @return string HTML string.
+     * TO CONNECT: how a module adds a panel to the account page.
+     *
+     * @return array<string, string>
      */
-    public function getServiceDetails(): string
+    public function adminDetails(): array
     {
         $id = $this->subClientId();
-        if ($id <= 0) return '<em>Not provisioned.</em>';
-        if (!$this->api) return '<em>PanelDNS: server connection not initialised.</em>';
-
+        if ($this->hasOldFields()) {
+            return ['Problem' => 'PanelDNS: ' . self::MSG_OLD_FIELDS];
+        }
+        if ($id <= 0 || !$this->api) {
+            return ['Status' => $id <= 0 ? 'Not set up.' : 'No connection: ' . ($this->connectProblem ?? 'not set up.')];
+        }
         $resp = $this->cachedSubClientSummary($id);
         if (!$resp['ok']) {
-            return '<em>PanelDNS: could not load service details ('
-                . $this->h($resp['error'] ?? 'API error') . ').</em>';
+            return ['Sub-client ID' => (string) $id, 'Problem' => 'Could not be read: ' . $resp['error']];
         }
 
-        $sub    = $resp['data']['sub_client'] ?? [];
-        $usage  = $resp['data']['usage']      ?? [];
-        $limits = $resp['data']['limits']     ?? [];
-        $server = $resp['data']['server']     ?? [];
+        $data    = $resp['data'];
+        $zones   = (int) ($data['limits']['zones'] ?? 0);
+        $records = (int) ($data['limits']['records'] ?? 0);
+        $rows    = [
+            'Sub-client ID'    => (string) $id,
+            'Status'           => (string) ($data['sub_client']['status'] ?? 'unknown'),
+            'Sub-client email' => (string) ($data['sub_client']['email'] ?? ''),
+            'Domains'          => (int) ($data['usage']['zones'] ?? 0) . ($zones > 0 ? " of {$zones}" : ' (no own limit)'),
+            'Records'          => (int) ($data['usage']['records'] ?? 0) . ' in total' . ($records > 0 ? ", up to {$records} per domain" : ''),
+        ];
 
-        $status = $sub['status'] ?? 'unknown';
-        $colour = match ($status) {
-            'active'    => '#0a7',
-            'suspended' => '#c80',
-            default     => '#888',
-        };
-
-        $zonesUsed  = (int) ($usage['zones']   ?? 0);
-        $zonesLimit = (int) ($limits['zones']  ?? 0);
-        $recsUsed   = (int) ($usage['records'] ?? 0);
-        $recsLimit  = (int) ($limits['records'] ?? 0);
-
-        $zoneBar = $this->progressBar($zonesUsed, $zonesLimit);
-        $recsBar = $this->progressBar($recsUsed, $recsLimit);
-
-        $lastSync = $usage['last_synced_at']
-            ?? $sub['last_synced_at']
-            ?? $server['last_synced_at']
-            ?? null;
-        $lastSyncStr = $lastSync
-            ? $this->h($lastSync)
-            : '<span style="color:#9ca3af;">—</span>';
-
-        // ZONE-LIST-01 / ADMIN-PAGE-01 (v2.5.2): the first page of zone names. /api/v1/zones
-        // pages at a fixed 50 and ignores per_page; the module sent per_page=20 and said
-        // "… and more" after 20 rows, so it said so for 20-50 zones it had all shown. The
-        // remainder now comes from meta.total.
-        $zoneNames = '<span style="color:#9ca3af;">—</span>';
-        $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
-        if ($zonesResp['ok'] && !empty($zonesResp['data']) && is_array($zonesResp['data'])) {
-            $rows      = array_values(array_filter($zonesResp['data'], 'is_array'));
-            $names     = array_map(fn ($z) => $this->h($z['name'] ?? ''), $rows);
-            $zoneNames = implode('<br>', $names);
-            $total     = (int) ($zonesResp['meta']['total'] ?? 0);
-            if ($total > count($names)) {
-                $zoneNames .= '<br><em style="color:#9ca3af;font-size:11px;">… and '
-                    . $this->h(number_format($total - count($names))) . ' more</em>';
+        // ZONE-LIST-01: the first page of names (a fixed 50).
+        $list = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
+        if ($list['ok'] && is_array($list['data'])) {
+            $names = [];
+            foreach ($list['data'] as $zone) {
+                if (is_array($zone)) {
+                    $names[] = ($zone['name'] ?? '') . (self::zoneIsOnNoServer($zone) ? ' (on no DNS server)' : '');
+                }
             }
+            $more = (int) ($list['meta']['total'] ?? 0) - count($names);
+            $rows['Domain names'] = implode(', ', $names) . ($more > 0 ? " and {$more} more" : '');
         }
-
-        return '<table style="border-collapse:collapse;font-size:13px;width:100%;">'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Module version</th>'
-            .     '<td style="padding:3px 8px;color:#6b7280;">paneldns-hostbill v' . $this->h($this->version) . '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Sub-client ID</th>'
-            .     '<td style="padding:3px 8px;font-weight:600;">' . $this->h($id) . '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Status</th>'
-            .     '<td style="padding:3px 8px;color:' . $this->h($colour) . ';font-weight:600;text-transform:capitalize;">' . $this->h($status) . '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Sub-client Email</th>'
-            .     '<td style="padding:3px 8px;">' . $this->h($sub['email'] ?? '') . '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Zones used / limit</th>'
-            .     '<td style="padding:3px 8px;">'
-            .         $this->h("{$zonesUsed} / " . ($zonesLimit > 0 ? $zonesLimit : '∞'))
-            .         $zoneBar
-            .     '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Records used / limit</th>'
-            .     '<td style="padding:3px 8px;">'
-            .         $this->h("{$recsUsed} / " . ($recsLimit > 0 ? $recsLimit : '∞'))
-            .         $recsBar
-            .     '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;">Last sync</th>'
-            .     '<td style="padding:3px 8px;">' . $lastSyncStr . '</td></tr>'
-            . '<tr><th style="text-align:left;padding:3px 8px;vertical-align:top;">Zones</th>'
-            .     '<td style="padding:3px 8px;font-size:12px;">' . $zoneNames . '</td></tr>'
-            . '</table>';
+        $rows['Module version'] = (string) $this->version;
+        return $rows;
     }
 
-    // ── Client area ───────────────────────────────────────────────────────────
+    /** adminDetails() as a table. NOT CONFIRMED as something HostBill calls. */
+    public function getServiceDetails(): string
+    {
+        $out = '';
+        foreach ($this->adminDetails() as $label => $text) {
+            $out .= '<tr><th style="text-align:left;vertical-align:top;padding:3px 8px;">' . $this->h($label) . '</th>'
+                . '<td style="padding:3px 8px;">' . $this->h($text) . '</td></tr>';
+        }
+        return '<table style="border-collapse:collapse;font-size:13px;width:100%;">' . $out . '</table>';
+    }
+
+    // ── Sign-in to PanelDNS ───────────────────────────────────────────────────
+
+    /** Shown to the customer when there is no sign-in link; the reason goes to the log. */
+    const MSG_NO_LOGIN = 'We could not sign you in right now. Please try again, or contact support.';
 
     /**
-     * Called by HostBill to render HTML in the client portal service view.
-     * Returns a self-contained HTML block embedded in HostBill's page.
+     * SEC-SSO-01: a fresh one-time sign-in link for this service's own account, or null.
      *
-     * Navigation is GET-based (?pdns=zones, ?pdns=records&zone=N, etc.).
-     * Mutations are POST-based (hidden pdns_action field in each form).
-     * All server-supplied values are escaped with htmlspecialchars().
+     * Minted by the stored Sub-client ID only: no email or other customer-controlled value
+     * ever chooses who is signed in. LOGIN-URL-01 (2.6.0): the link is used exactly as
+     * PanelDNS gives it (it can be on the reseller's own portal domain).
+     */
+    public function loginUrl(): ?string
+    {
+        $id = $this->subClientId();
+        if (!$this->api || $id <= 0) {
+            return null;
+        }
+        $resp = $this->api->mintSubClientSsoToken($id);
+        $url  = $resp['ok'] && is_string($resp['data']['login_url'] ?? null) ? $resp['data']['login_url'] : '';
+        // SEC: no javascript: or data: link, and nothing that can break out of a header.
+        if (preg_match('#^https://[^\s"\'<>\\\\]+$#D', $url) === 1) {
+            return $url;
+        }
+        $this->staffLog("no sign-in link for sub-client #{$id}: " . (self::isSsoRefusedPlatformAdmin($resp)
+            ? 'PanelDNS does not sign in a platform administrator (sso_refused_platform_admin)'
+            : ($resp['error'] ?? 'the answer has no https login_url')));
+        return null;
+    }
+
+    /**
+     * Send the browser to PanelDNS. NOT CONFIRMED as something HostBill calls. TO CONNECT:
+     * HostBill's own name for a module's login button; the work is in loginUrl().
+     */
+    public function ssoLogin(): void
+    {
+        $url = $this->loginUrl();
+        if ($url === null) {
+            echo $this->h(self::MSG_NO_LOGIN);
+            exit();
+        }
+        header('Location: ' . $url, true, 302);
+        exit();
+    }
+
+    // ── Customer pages ────────────────────────────────────────────────────────
+
+    /**
+     * The customer's DNS manager. NOT CONFIRMED: `clientArea` is in no public HostBill
+     * document; the work is in customerPage().
      */
     public function clientArea(): string
     {
+        return $this->customerPage($_GET, $_POST, (string) ($_SERVER['REQUEST_URI'] ?? '/'));
+    }
+
+    /**
+     * One page of the DNS manager as HTML, for this service's customer.
+     *
+     * Pages are chosen by `pdns` in $get; changes are sent as `pdns_action` in $post, with a
+     * form token. Everything from the customer or PanelDNS is escaped.
+     *
+     * TO CONNECT: HostBill's way to show a module's page in the client area, which must make
+     * sure that the service belongs to the customer who is signed in.
+     */
+    public function customerPage(array $get, array $post, string $uri = '/'): string
+    {
+        $this->get   = $get;
+        $this->post  = $post;
+        $this->uri   = $uri;
+        $this->typed = [];
+
         if (!$this->api) {
-            return '<div class="alert alert-danger">PanelDNS: server connection not configured. Please contact support.</div>';
+            $this->staffLog('customer page for service #' . $this->serviceId() . ': ' . ($this->connectProblem ?? 'no connection'));
+            return $this->notice('danger', self::MSG_SERVER_ERROR);
         }
-
         if ($this->subClientId() <= 0) {
-            return '<div class="alert alert-info">Your DNS hosting account is being set up. Please check back shortly or contact support.</div>';
+            return $this->notice('info', 'Your DNS service is being set up. Please check back shortly, or contact support.');
         }
-
-        // RATE-01: rate-limit all client-area requests to 60 per minute per service.
-        // Uses a session counter since \WHMCS\Cache\Store is not available in HostBill.
-        // Mirrors the FIX-M6 rate limit in EmbeddedDnsManager::handle() in the WHMCS module.
+        // RATE-01: 60 requests a minute per service and session.
         if ($this->rateLimitExceeded()) {
-            return '<div class="alert alert-danger">Too many requests. Please wait a moment and try again.</div>';
+            return $this->notice('danger', self::MSG_BUSY);
         }
 
-        // POST mutations take priority over GET page renders.
-        $postAction = trim((string) ($_POST['pdns_action'] ?? ''));
-        if ($postAction !== '') {
-            return $this->dispatchPostAction($postAction);
+        $action = $this->input($post, 'pdns_action');
+        if ($action !== '') {
+            return $this->change($action);
         }
-
-        $getPage = trim((string) ($_GET['pdns'] ?? ''));
-
-        // SSO redirect: mint a token and use a JS redirect (since we return HTML).
-        if ($getPage === 'sso') {
-            return $this->doClientSsoRedirect();
-        }
-
-        // EXPORT-01: BIND zone download — streams file and exits (never returns HTML).
-        if ($getPage === 'zone-export') {
-            return $this->doZoneExport();
-        }
-
-        return match ($getPage) {
+        return match ($this->input($get, 'pdns')) {
             'zones'       => $this->renderZonesList(),
             'records'     => $this->renderRecords(),
             'zone-create' => $this->renderZoneCreate(),
             'zone-import' => $this->renderZoneImport(),
+            'zone-export' => $this->doZoneExport(),
+            'sso'         => $this->renderSignIn(),
             default       => $this->renderOverview(),
         };
     }
 
-    // ── POST dispatch ─────────────────────────────────────────────────────────
-
-    /**
-     * Dispatch a POST mutation after verifying CSRF.
-     * All mutating form submissions go through here.
-     */
-    private function dispatchPostAction(string $action): string
+    /** One submitted value as trimmed text; '' when it is missing or not text. */
+    private function input(array $from, string $key): string
     {
-        $this->requireCsrf();
-
-        return match ($action) {
-            'do-zone-create'   => $this->doZoneCreate(),
-            'do-zone-import'   => $this->doZoneImport(),
-            'do-zone-delete'   => $this->doZoneDelete(),
-            'do-record-create' => $this->doRecordCreate(),
-            'do-record-update' => $this->doRecordUpdate(),
-            'do-record-delete' => $this->doRecordDelete(),
-            'do-dnssec-toggle' => $this->doDnssecToggle(),
-            default            => $this->renderOverview(),
-        };
+        return is_scalar($from[$key] ?? null) ? trim((string) $from[$key]) : '';
     }
 
-    // ── Client area pages ─────────────────────────────────────────────────────
+    /**
+     * One change by the customer. The form token is checked first, then that the service and
+     * its account are active; each change checks the ownership of the domain itself.
+     */
+    private function change(string $action): string
+    {
+        $changes = [
+            'do-zone-create'   => fn (): string => $this->doZoneCreate(),
+            'do-zone-import'   => fn (): string => $this->doZoneImport(),
+            'do-zone-delete'   => fn (): string => $this->doZoneDelete(),
+            'do-record-create' => fn (): string => $this->doRecordCreate(),
+            'do-record-update' => fn (): string => $this->doRecordUpdate(),
+            'do-record-delete' => fn (): string => $this->doRecordDelete(),
+            'do-dnssec-toggle' => fn (): string => $this->doDnssecToggle(),
+        ];
+        if (!isset($changes[$action])) {
+            return $this->renderOverview();
+        }
+        if (!$this->csrfValid()) {
+            // FORM-EXPIRED-01: nothing from an unverified request is used, not even its text.
+            $this->post = [];
+            $this->flash('error', 'This page had expired, so nothing was changed. Please try again.');
+            return $this->renderZonesList();
+        }
+        $problem = $this->changeProblem();
+        if ($problem !== null) {
+            $this->flash('error', $problem);
+            return $this->renderOverview();
+        }
+        return $changes[$action]();
+    }
+
+    const MSG_SUSPENDED = 'This service is suspended, so your DNS cannot be changed. Please contact support.';
 
     /**
-     * Overview — default client area view.
-     * Shows usage cards, nameservers, zone health widget, and action buttons.
+     * SUSPEND-01 (2.6.0): why this customer may change nothing now, or null. Asks PanelDNS
+     * without the cache; no answer means no change.
      */
+    private function changeProblem(): ?string
+    {
+        if (!$this->serviceIsActive()) {
+            return self::MSG_SUSPENDED;
+        }
+        $id   = $this->subClientId();
+        $resp = $this->api->subClientSummary($id);
+        if (!$resp['ok']) {
+            return $this->apiError($resp);
+        }
+        self::$summaryCache[$this->api->identityHash() . ':' . $id] = ['ts' => time(), 'resp' => $resp];
+        return ($resp['data']['sub_client']['status'] ?? '') === 'active' ? null : self::MSG_SUSPENDED;
+    }
+
+    /** HostBill's own status of the service, when it gave one. */
+    private function serviceIsActive(): bool
+    {
+        return in_array((string) ($this->account_details['status'] ?? ''), ['', 'Active'], true);
+    }
+
+    /** Whether the edit buttons are shown; changeProblem() decides whether a change is made. */
+    private function canChange(): bool
+    {
+        if (!$this->serviceIsActive()) {
+            return false;
+        }
+        $resp = $this->cachedSubClientSummary($this->subClientId());
+        return $resp['ok'] && ($resp['data']['sub_client']['status'] ?? '') === 'active';
+    }
+
+    // ── Pages ─────────────────────────────────────────────────────────────────
+
+    /** The service's name for customers (BRAND-01: never PanelDNS). */
+    private function serviceName(): string
+    {
+        $name = $this->option('option13');
+        return $name !== '' ? $name : 'DNS Hosting';
+    }
+
+    private function heading(string $title, string $backPage = '', string $backLabel = ''): string
+    {
+        return '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:12px;">'
+            . '<h4 style="margin:0;">' . $this->h($title) . '</h4>'
+            . ($backLabel !== '' ? '<a href="' . $this->h($this->pageUrl($backPage)) . '" class="btn btn-sm btn-link">' . $this->h($backLabel) . '</a>' : '')
+            . '</div>';
+    }
+
+    private function notice(string $kind, string $text): string
+    {
+        return '<div class="alert alert-' . $kind . '" style="margin-bottom:12px;">' . $this->h($text) . '</div>';
+    }
+
+    private function link(string $url, string $label, string $class): string
+    {
+        return '<a href="' . $this->h($url) . '" class="btn ' . $class . '">' . $this->h($label) . '</a> ';
+    }
+
+    /** The start of a form: action, token and hidden fields. The action never keeps ?edit=. */
+    private function formOpen(string $action, array $hidden = [], string $page = 'zones', string $attributes = ''): string
+    {
+        $out = '<form method="POST" action="' . $this->h($this->pageUrl($page, isset($hidden['zone_id']) && $page === 'records' ? ['zone' => $hidden['zone_id']] : [])) . '"'
+            . ($attributes !== '' ? ' ' . $attributes : '') . '>';
+        foreach (['pdns_action' => $action, 'csrf' => $this->csrfToken()] + $hidden as $name => $value) {
+            $out .= '<input type="hidden" name="' . $this->h($name) . '" value="' . $this->h($value) . '">';
+        }
+        return $out;
+    }
+
     private function renderOverview(): string
     {
         $id   = $this->subClientId();
-        $out  = $this->flashHtml();
-
+        $out  = $this->flashHtml() . $this->heading($this->serviceName());
         $resp = $this->cachedSubClientSummary($id);
         if (!$resp['ok']) {
-            return $out
-                . '<div class="alert alert-warning">Could not load account details. Please try again or contact support.</div>'
-                . '<a href="' . $this->h($this->pageUrl('sso')) . '" class="btn btn-primary">Login to PanelDNS Portal</a>';
+            return $out . $this->notice('warning', $this->apiError($resp));
         }
 
-        $sub    = $resp['data']['sub_client'] ?? [];
-        $usage  = $resp['data']['usage']      ?? [];
-        $limits = $resp['data']['limits']     ?? [];
-        $status = $sub['status'] ?? 'unknown';
-
-        // Suspension notice.
-        if ($status === 'suspended') {
-            $out .= '<div class="alert alert-danger"><strong>Your account is currently suspended.</strong> '
-                . 'Please contact support to restore access.</div>';
+        $can = $this->canChange();
+        if (!$can) {
+            $out .= $this->notice('danger', self::MSG_SUSPENDED);
         }
 
-        // Usage cards.
-        $zonesUsed  = (int) ($usage['zones']   ?? 0);
-        $zonesLimit = (int) ($limits['zones']  ?? 0);
-        $recsUsed   = (int) ($usage['records'] ?? 0);
-        $recsLimit  = (int) ($limits['records'] ?? 0);
+        $zones   = (int) ($resp['data']['limits']['zones'] ?? 0);
+        $records = (int) ($resp['data']['limits']['records'] ?? 0);
+        // RECORDS-LIMIT-01 (2.6.0): the record limit is per domain, the count is for all.
+        $out .= '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px;">'
+            . $this->usageCard('Domains', (int) ($resp['data']['usage']['zones'] ?? 0), $zones, '')
+            . $this->usageCard('DNS records in total', (int) ($resp['data']['usage']['records'] ?? 0), 0,
+                $records > 0 ? "Up to {$records} per domain" : '')
+            . '</div>';
 
-        $out .= '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-bottom:16px;">';
-        $out .= $this->usageCard('DNS Zones',   $zonesUsed, $zonesLimit);
-        $out .= $this->usageCard('DNS Records', $recsUsed,  $recsLimit);
-        $out .= '</div>';
+        $out .= $this->nameserverHtml($this->cachedNameservers());
 
-        // Nameservers.
-        $ns = $this->cachedNameservers();
-        if (!empty($ns)) {
-            $out .= '<div class="panel panel-default" style="margin-bottom:16px;">'
-                . '<div class="panel-heading"><strong>Your Nameservers</strong></div>'
-                . '<div class="panel-body"><p style="margin-bottom:8px;color:#6b7280;font-size:13px;">'
-                . 'Point your domains to these nameservers:</p>'
-                . '<ul style="margin:0;padding-left:20px;">';
-            foreach ($ns as $n) {
-                $out .= '<li><code>' . $this->h($n) . '</code></li>';
+        // ADMIN-PAGE-01: the first page (a fixed 50) is enough for a warning.
+        $list = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
+        $out .= $this->zoneProblemsHtml($list['ok'] && is_array($list['data']) ? $list['data'] : []);
+
+        $out .= '<div style="display:flex;gap:8px;flex-wrap:wrap;">' . $this->link($this->pageUrl('zones'), $can ? 'Manage domains' : 'View domains', 'btn-primary');
+        if ($can) {
+            $out .= $this->link($this->pageUrl('sso'), 'Open the full DNS panel', 'btn-default');
+        }
+        return $out . '</div>';
+    }
+
+    private function zoneProblemsHtml(array $zones): string
+    {
+        $items = '';
+        foreach ($zones as $zone) {
+            $state = is_array($zone) ? $this->zoneState($zone) : ['help' => ''];
+            if ($state['help'] !== '') {
+                $items .= '<li>' . $this->h(($zone['name'] ?? '') . ': ' . $state['label'] . '. ' . $state['help']) . '</li>';
             }
-            $out .= '</ul></div></div>';
         }
-
-        // Zone health widget: surface only troubled zones so client sees problems first.
-        // ADMIN-PAGE-01: the first page (a fixed 50); per_page=20 was ignored.
-        try {
-            $zonesResp = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
-            if ($zonesResp['ok'] && !empty($zonesResp['data'])) {
-                $troubled = array_filter($zonesResp['data'], fn ($z) => ($z['status'] ?? 'active') !== 'active');
-                if (!empty($troubled)) {
-                    $out .= '<div class="alert alert-warning"><strong>Zone issues detected:</strong>'
-                        . '<ul style="margin:4px 0 0 16px;">';
-                    foreach ($troubled as $z) {
-                        $out .= '<li>' . $this->h($z['name'] ?? '') . ' — ' . $this->h($z['status'] ?? '') . '</li>';
-                    }
-                    $out .= '</ul></div>';
-                }
-            }
-        } catch (\Throwable $e) { /* non-fatal — widget simply does not render */ }
-
-        // Action buttons.
-        $out .= '<div style="display:flex;gap:8px;flex-wrap:wrap;">';
-        $out .= '<a href="' . $this->h($this->pageUrl('zones')) . '" class="btn btn-primary">Manage DNS Zones</a> ';
-        $out .= '<a href="' . $this->h($this->pageUrl('sso'))   . '" class="btn btn-default">Open Full Portal</a>';
-        $out .= '</div>';
-
-        return $out;
+        return $items === '' ? '' : '<div class="alert alert-warning"><strong>These domains need attention:</strong>'
+            . '<ul style="margin:4px 0 0 16px;">' . $items . '</ul></div>';
     }
 
     /**
-     * Zones list — table of all zones for this sub-client.
+     * What a domain's status means to the customer; 'help' is '' for one that is fine.
+     *
+     * @return array{label:string, help:string, live:bool}
      */
+    private function zoneState(array $zone): array
+    {
+        $status = strtolower((string) ($zone['status'] ?? 'active'));
+        if ($status === 'active' && self::zoneIsOnNoServer($zone)) {
+            return ['label' => 'Not live yet', 'help' => 'It is saved, but does not work yet. Please contact support.', 'live' => false];
+        }
+        return match ($status) {
+            'active'                  => ['label' => 'Active', 'help' => '', 'live' => true],
+            'provisioning', 'pending' => ['label' => 'Being set up', 'help' => 'This normally takes a few minutes. If it has not finished in an hour, contact support.', 'live' => false],
+            'suspended'               => ['label' => 'Paused', 'help' => 'You cannot change it right now. Contact support to find out why.', 'live' => false],
+            'deleted'                 => ['label' => 'Being removed', 'help' => 'No action is needed.', 'live' => false],
+            default                   => ['label' => 'Needs attention', 'help' => 'Contact support and give them its name.', 'live' => false],
+        };
+    }
+
+    /** ZONE-NS-01 (2.6.0): a domain's own nameservers, else the service's. @return string[] */
+    private function zoneNameservers(array $zone): array
+    {
+        $own = PanelDnsApiHb::nameList($zone['nameservers'] ?? null);
+        return $own !== [] ? $own : $this->cachedNameservers();
+    }
+
+    private function nameserverHtml(array $names): string
+    {
+        if ($names === []) {
+            return '';
+        }
+        return '<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:4px;padding:10px 14px;margin-bottom:14px;font-size:13px;color:#0c4a6e;">'
+            . '<strong>Point your domain to these nameservers:</strong> '
+            . implode(', ', array_map(fn ($n) => '<code>' . $this->h($n) . '</code>', $names)) . '</div>';
+    }
+
     private function renderZonesList(): string
     {
-        $id    = $this->subClientId();
+        $can  = $this->canChange();
+        $out  = $this->flashHtml() . $this->heading('Your domains', '', 'Back to overview');
         // PAGE-01: zones page at a fixed 50 (per_page is ignored); read every page.
-        $resp  = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $id]);
-        $zones = $resp['ok'] ? $resp['data'] : [];
-        $csrf  = $this->csrfToken();
-        $out   = $this->flashHtml();
-
-        $out .= '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">'
-            . '<h4 style="margin:0;">DNS Zones</h4>'
-            . '<div>'
-            . '<a href="' . $this->h($this->pageUrl('zone-create')) . '" class="btn btn-sm btn-success">+ Add Zone</a> '
-            . '<a href="' . $this->h($this->pageUrl('zone-import')) . '" class="btn btn-sm btn-default">Import BIND</a> '
-            . '<a href="' . $this->h($this->pageUrl()) . '" class="btn btn-sm btn-link">← Overview</a>'
-            . '</div></div>';
-
+        $resp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $this->subClientId()]);
         if (!$resp['ok']) {
-            // ERR-LEAK-01: generic on 0/5xx, the detail to the error log.
-            $out .= '<div class="alert alert-danger">Could not load zones: ' . $this->h($this->apiError($resp, 'API error')) . '</div>';
-            return $out;
+            return $out . $this->notice('danger', $this->apiError($resp));
+        }
+        $out .= $can
+            ? '<p>' . $this->link($this->pageUrl('zone-create'), 'Add a domain', 'btn-sm btn-success')
+                . $this->link($this->pageUrl('zone-import'), 'Import a zone file', 'btn-sm btn-default') . '</p>'
+            : $this->notice('danger', self::MSG_SUSPENDED);
+        if ($resp['data'] === []) {
+            return $out . $this->notice('info', 'You have no domains here yet.');
         }
 
-        if (empty($zones)) {
-            $out .= '<div class="alert alert-info">No zones yet. '
-                . '<a href="' . $this->h($this->pageUrl('zone-create')) . '">Add your first zone →</a></div>';
-            return $out;
+        $rows = '';
+        foreach ($resp['data'] as $zone) {
+            $zoneId = (int) ($zone['id'] ?? 0);
+            $name   = (string) ($zone['name'] ?? '');
+            $state  = $this->zoneState($zone);
+            $rows  .= '<tr><td>' . $this->h($name) . '</td><td title="' . $this->h($state['help']) . '">' . $this->h($state['label']) . '</td><td>'
+                . $this->link($this->pageUrl('records', ['zone' => $zoneId]), $can ? 'Manage' : 'View', 'btn-xs btn-primary')
+                . $this->link($this->pageUrl('zone-export', ['zone' => $zoneId]), 'Export', 'btn-xs btn-default');
+            if ($can && ($zone['status'] ?? '') !== 'suspended') {
+                $rows .= $this->formOpen('do-zone-delete', ['zone_id' => $zoneId], 'zones',
+                    // JS-ESC-01: a JS string literal (jsString()), then HTML-escaped for the attribute.
+                    'style="display:inline;" onsubmit="return confirm(' . $this->h(self::jsString("Delete {$name} and all its DNS records? This cannot be undone.")) . ')"')
+                    . '<button type="submit" class="btn btn-xs btn-danger">Delete</button></form>';
+            }
+            $rows .= '</td></tr>';
         }
-
-        $out .= '<table class="table table-striped table-hover" style="font-size:13px;">'
-            . '<thead><tr><th>Zone Name</th><th>Status</th><th>Actions</th></tr></thead>'
-            . '<tbody>';
-
-        foreach ($zones as $zone) {
-            $zid      = (int) ($zone['id'] ?? 0);
-            $name     = (string) ($zone['name'] ?? '');
-            $zstatus  = (string) ($zone['status'] ?? 'active');
-            $zcolour  = $zstatus === 'active' ? '#0a7' : '#c80';
-
-            $recordsUrl = $this->pageUrl('records') . '&zone=' . $zid;
-            $exportUrl  = $this->pageUrl('zone-export') . '&zone=' . $zid;
-
-            $out .= '<tr>'
-                . '<td>' . $this->h($name) . '</td>'
-                . '<td><span style="color:' . $this->h($zcolour) . ';font-weight:600;text-transform:capitalize;">'
-                .     $this->h($zstatus) . '</span></td>'
-                . '<td>'
-                .     '<a href="' . $this->h($recordsUrl) . '" class="btn btn-xs btn-primary">Manage</a> '
-                .     '<a href="' . $this->h($exportUrl)  . '" class="btn btn-xs btn-default">Export</a> '
-                .     '<form method="POST" action="" style="display:inline;" '
-                // JS-ESC-01: a JS string literal (jsString()), then HTML-escaped for the attribute.
-                .         'onsubmit="return confirm(' . $this->h(self::jsString('Delete zone ' . $name . '? This cannot be undone.')) . ')">'
-                .         '<input type="hidden" name="pdns_action" value="do-zone-delete">'
-                .         '<input type="hidden" name="zone_id" value="' . $this->h($zid) . '">'
-                .         '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-                .         '<button type="submit" class="btn btn-xs btn-danger">Delete</button>'
-                .     '</form>'
-                . '</td>'
-                . '</tr>';
-        }
-
-        $out .= '</tbody></table>';
-        return $out;
+        return $out . '<table class="table table-striped table-hover" style="font-size:13px;">'
+            . '<thead><tr><th>Domain</th><th>Status</th><th>Actions</th></tr></thead><tbody>' . $rows . '</tbody></table>';
     }
 
-    /**
-     * Records page — table of records for one zone, plus add/edit forms and DNSSEC.
-     */
+    /** The records of one domain, with the forms and DNSSEC. */
     private function renderRecords(): string
     {
-        $zoneId = (int) ($_GET['zone'] ?? 0);
-        if ($zoneId <= 0) { return $this->renderZonesList(); }
-
-        $zone = $this->fetchOwnZone($zoneId);
-        if (!$zone) {
-            $this->flash('error', 'Zone not found.');
+        $zoneId = (int) $this->input($this->get, 'zone');
+        $zone   = $this->fetchOwnZone($zoneId);
+        if ($zone === null) {
+            $this->flash('error', self::MSG_NOT_FOUND);
             return $this->renderZonesList();
         }
 
-        // PAGE-01: records honour per_page (1-500); read every page, not the first 200.
+        $state   = $this->zoneState($zone);
+        $can     = $this->canChange() && ($zone['status'] ?? '') !== 'suspended';
+        $canEdit = $can && ($zone['kind'] ?? 'primary') !== 'secondary';
+        $out     = $this->flashHtml() . $this->heading('DNS records for ' . ($zone['name'] ?? ''), 'zones', 'Back to your domains')
+            . $this->nameserverHtml($this->zoneNameservers($zone));
+        if ($state['help'] !== '') {
+            $out .= $this->notice('warning', $state['label'] . '. ' . $state['help']);
+        } elseif (!$can) {
+            $out .= $this->notice('danger', self::MSG_SUSPENDED);
+        } elseif (!$canEdit) {
+            $out .= $this->notice('info', 'The records of this domain are copied from another server, so they cannot be changed here.');
+        }
+
+        // PAGE-01: records honour per_page (1-500); read every page.
         $records = $this->api->getAllPages("/api/v1/zones/{$zoneId}/records", ['per_page' => 500]);
-        $recs    = $records['ok'] ? $records['data'] : [];
-        $dnssec  = $this->fetchDnssecStatus($zoneId);
-        $ns      = $this->cachedNameservers();
-        $csrf    = $this->csrfToken();
-        $editId  = (int) ($_GET['edit'] ?? 0) ?: null;
-        $out     = $this->flashHtml();
-
-        // Header.
-        $out .= '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">'
-            . '<h4 style="margin:0;">Records: <strong>' . $this->h($zone['name'] ?? '') . '</strong></h4>'
-            . '<a href="' . $this->h($this->pageUrl('zones')) . '" class="btn btn-sm btn-link">← Zones</a>'
-            . '</div>';
-
-        // NS-CARD-01: nameservers "point your domain here" card.
-        if (!empty($ns)) {
-            $out .= '<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:4px;padding:10px 14px;margin-bottom:14px;font-size:13px;">'
-                . '<strong>Point your domain here:</strong> '
-                . implode(', ', array_map(fn ($n) => '<code>' . $this->h($n) . '</code>', $ns))
-                . '</div>';
-        }
-
         if (!$records['ok']) {
-            // ERR-LEAK-01: generic on 0/5xx, the detail to the error log.
-            $out .= '<div class="alert alert-danger">Could not load records: ' . $this->h($this->apiError($records, 'API error')) . '</div>';
-        } elseif (empty($recs)) {
-            $out .= '<div class="alert alert-info">No records yet. Add one below.</div>';
-        } else {
-            $out .= '<table class="table table-condensed table-hover" style="font-size:12px;">'
-                . '<thead><tr><th>Name</th><th>Type</th><th>Content</th><th>TTL</th><th>Prio</th><th>Actions</th></tr></thead>'
-                . '<tbody>';
-
-            foreach ($recs as $rec) {
-                $rid    = (int) ($rec['id'] ?? 0);
-                $isEdit = ($editId !== null && $editId === $rid);
-
-                if ($isEdit) {
-                    $out .= '<tr style="background:#fffbeb;"><td colspan="6">'
-                        . $this->recordEditFormHtml($zoneId, $rec, $csrf)
-                        . '</td></tr>';
-                } else {
-                    $editUrl = $this->pageUrl('records') . '&zone=' . $zoneId . '&edit=' . $rid;
-                    $out .= '<tr>'
-                        . '<td>' . $this->h($rec['name'] ?? '') . '</td>'
-                        . '<td><span class="label label-default">' . $this->h($rec['type'] ?? '') . '</span></td>'
-                        . '<td style="max-width:280px;word-break:break-all;">' . $this->h($rec['content'] ?? '') . '</td>'
-                        . '<td>' . $this->h($rec['ttl'] ?? '') . '</td>'
-                        . '<td>' . $this->h($rec['priority'] ?? '') . '</td>'
-                        . '<td>'
-                        .     '<a href="' . $this->h($editUrl) . '" class="btn btn-xs btn-default">Edit</a> '
-                        .     '<form method="POST" action="" style="display:inline;" onsubmit="return confirm(\'Delete this record?\')">'
-                        .         '<input type="hidden" name="pdns_action" value="do-record-delete">'
-                        .         '<input type="hidden" name="zone_id" value="' . $this->h($zoneId) . '">'
-                        .         '<input type="hidden" name="record_id" value="' . $this->h($rid) . '">'
-                        .         '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-                        .         '<button type="submit" class="btn btn-xs btn-danger">Del</button>'
-                        .     '</form>'
-                        . '</td></tr>';
-                }
-            }
-            $out .= '</tbody></table>';
+            return $out . $this->notice('danger', $this->apiError($records));
         }
-
-        // Add record form.
-        $out .= '<div class="panel panel-default" style="margin-top:16px;">'
-            . '<div class="panel-heading"><strong>Add Record</strong></div>'
-            . '<div class="panel-body">'
-            . $this->recordAddFormHtml($zoneId, $csrf)
-            . '</div></div>';
-
-        // DNSSEC-01: signing state + DS records card. null if provider doesn't support it.
-        if ($dnssec !== null) {
-            $enabled = (bool) ($dnssec['enabled'] ?? false);
-            $out .= '<div class="panel panel-default" style="margin-top:12px;">'
-                . '<div class="panel-heading"><strong>DNSSEC</strong></div>'
-                . '<div class="panel-body">'
-                . '<p>Signing is currently <strong>' . ($enabled ? 'enabled' : 'disabled') . '</strong>.</p>';
-            if ($enabled && !empty($dnssec['ds_records'])) {
-                $out .= '<p><strong>DS Records</strong> (add these to your domain registrar):</p>'
-                    . '<ul style="font-family:monospace;font-size:12px;">';
-                foreach ($dnssec['ds_records'] as $ds) {
-                    $out .= '<li>' . $this->h($ds) . '</li>';
-                }
-                $out .= '</ul>';
-            }
-            $out .= '<form method="POST" action="">'
-                . '<input type="hidden" name="pdns_action" value="do-dnssec-toggle">'
-                . '<input type="hidden" name="zone_id" value="' . $this->h($zoneId) . '">'
-                . '<input type="hidden" name="enable" value="' . ($enabled ? '0' : '1') . '">'
-                . '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-                . '<button type="submit" class="btn btn-sm ' . ($enabled ? 'btn-warning' : 'btn-success') . '">'
-                . ($enabled ? 'Disable DNSSEC' : 'Enable DNSSEC')
-                . '</button></form>'
-                . '</div></div>';
+        $out .= $this->recordsTableHtml($zoneId, $records['data'], $canEdit);
+        if ($canEdit) {
+            $out .= '<div class="panel panel-default" style="margin-top:16px;"><div class="panel-heading"><strong>Add a record</strong></div><div class="panel-body">'
+                . $this->recordFormHtml($zoneId, null, $this->typed['record-new'] ?? []) . '</div></div>';
         }
+        return $out . $this->dnssecHtml($zoneId, $can);
+    }
 
-        return $out;
+    private function recordsTableHtml(int $zoneId, array $records, bool $canEdit): string
+    {
+        if ($records === []) {
+            return $this->notice('info', 'This domain has no records yet.');
+        }
+        $editId = (int) $this->input($this->get, 'edit');
+        $rows   = '';
+        foreach ($records as $rec) {
+            $id   = (int) ($rec['id'] ?? 0);
+            $lock = self::recordLock($rec);
+            if ($canEdit && $lock === '' && $id > 0 && $id === $editId) {
+                $rows .= '<tr style="background:#fffbeb;"><td colspan="6">' . $this->recordFormHtml($zoneId, $rec, $this->typed['record-' . $id] ?? []) . '</td></tr>';
+                continue;
+            }
+            $actions = '';
+            if ($canEdit && $lock !== '') {
+                // RECORD-LOCK-01 (2.6.0): a locked record has no buttons.
+                $actions = '<small>' . $this->h($lock) . '</small>';
+            } elseif ($canEdit) {
+                $actions = $this->link($this->pageUrl('records', ['zone' => $zoneId, 'edit' => $id]), 'Edit', 'btn-xs btn-default')
+                    . $this->formOpen('do-record-delete', ['zone_id' => $zoneId, 'record_id' => $id], 'records',
+                        'style="display:inline;" onsubmit="return confirm(\'Delete this record?\')"')
+                    . '<button type="submit" class="btn btn-xs btn-danger">Delete</button></form>';
+            }
+            $rows .= '<tr><td>' . $this->h($rec['name'] ?? '') . '</td><td>' . $this->h($rec['type'] ?? '') . '</td>'
+                . '<td style="max-width:280px;word-break:break-all;">' . $this->h($rec['content'] ?? '') . '</td>'
+                . '<td>' . $this->h($rec['ttl'] ?? '') . '</td><td>' . $this->h($rec['priority'] ?? '') . '</td><td>' . $actions . '</td></tr>';
+        }
+        return '<table class="table table-condensed table-hover" style="font-size:12px;">'
+            . '<thead><tr><th>Name</th><th>Type</th><th>Value</th><th>TTL (seconds)</th><th>Priority</th><th>Actions</th></tr></thead>'
+            . '<tbody>' . $rows . '</tbody></table>';
     }
 
     /**
-     * Zone create form.
+     * The form for a new record ($rec null) or an existing one. FORM-KEEP-01: $typed is what
+     * the customer entered when it was refused, and wins over the stored values.
      */
+    private function recordFormHtml(int $zoneId, ?array $rec, array $typed): string
+    {
+        $value   = fn (string $key, $default): string => (string) ($typed[$key] ?? $rec[$key] ?? $default);
+        $stored  = strtoupper((string) ($rec['type'] ?? ''));
+        $current = strtoupper($value('type', 'A'));
+        if ($rec !== null && !isset(self::RECORD_TYPES[$stored])) {
+            // RECORD-LOCK-01: the form does not know this type, so it cannot be changed.
+            $type = '<input type="text" value="' . $this->h($stored) . '" class="form-control input-sm" disabled>';
+        } else {
+            $type = '<select name="type" class="form-control input-sm">';
+            foreach (self::RECORD_TYPES as $name => $example) {
+                $type .= '<option value="' . $name . '" title="' . $this->h('For example ' . $example) . '"' . ($name === $current ? ' selected' : '') . '>' . $name . '</option>';
+            }
+            $type .= '</select>';
+        }
+        $field = fn (string $label, string $html): string => '<label style="font-size:11px;font-weight:normal;display:block;">' . $this->h($label) . $html . '</label>';
+        $text  = fn (string $name, $default, string $more): string =>
+            '<input name="' . $name . '" value="' . $this->h($value($name, $default)) . '" class="form-control input-sm" ' . $more . '>';
+
+        return $this->formOpen(
+            $rec === null ? 'do-record-create' : 'do-record-update',
+            ['zone_id' => $zoneId] + ($rec === null ? [] : ['record_id' => (int) ($rec['id'] ?? 0)]),
+            'records',
+            'style="display:flex;flex-wrap:wrap;gap:6px;align-items:flex-end;"'
+        )
+            . $field('Name (@ is the domain itself)', $text('name', '@', 'type="text" maxlength="253" required'))
+            . $field('Type', $type)
+            . $field('Value', $text('content', '', 'type="text" maxlength="4096" required'))
+            . $field('TTL (seconds)', $text('ttl', self::TTL_DEFAULT, 'type="number" min="60" max="86400"'))
+            . $field('Priority (MX and SRV only)', $text('priority', '', 'type="number" min="0" max="65535"'))
+            . '<button type="submit" class="btn btn-sm btn-primary">' . ($rec === null ? 'Add' : 'Save') . '</button>'
+            . ($rec === null ? '' : $this->link($this->pageUrl('records', ['zone' => $zoneId]), 'Cancel', 'btn-sm btn-default'))
+            . '</form>';
+    }
+
+    /** DNSSEC-01: signing state and DS records; nothing when the domain has no DNSSEC. */
+    private function dnssecHtml(int $zoneId, bool $can): string
+    {
+        $resp = $this->api->get("/api/v1/zones/{$zoneId}/dnssec");
+        if (!$resp['ok'] || !is_array($resp['data'])) {
+            return '';
+        }
+        $on      = !empty($resp['data']['enabled']);
+        $pending = $on && !empty($resp['data']['disable_pending']);
+        $out     = '<div class="panel panel-default" style="margin-top:12px;"><div class="panel-heading"><strong>DNSSEC</strong></div><div class="panel-body">'
+            . '<p>DNSSEC is <strong>' . ($on ? 'on' : 'off') . '</strong>.</p>';
+        if ($pending) {
+            $out .= $this->notice('info', self::MSG_DNSSEC_PENDING);
+        }
+        $ds = array_filter(is_array($resp['data']['ds_records'] ?? null) ? $resp['data']['ds_records'] : [], 'is_string');
+        if ($on && !$pending && $ds !== []) {
+            $out .= '<p>Your domain registrar needs this DS record:</p><ul style="font-family:monospace;font-size:12px;word-break:break-all;">'
+                . implode('', array_map(fn ($line) => '<li>' . $this->h($line) . '</li>', $ds)) . '</ul>';
+        }
+        if ($can && !$pending) {
+            $out .= $this->formOpen('do-dnssec-toggle', ['zone_id' => $zoneId, 'enable' => $on ? '0' : '1'], 'records');
+            if ($on) {
+                // DNSSEC-OFF-01 (2.6.0): with the DS record still at the registrar, a domain
+                // without DNSSEC stops working for many visitors.
+                $out .= '<p><strong>Before you switch it off:</strong> remove the DS record at your registrar and wait two days. Otherwise your domain can stop working.</p>'
+                    . '<p><label style="font-weight:normal;"><input type="checkbox" name="ds_removed" value="1" required> I removed the DS record at my registrar.</label></p>';
+            }
+            $out .= '<button type="submit" class="btn btn-sm ' . ($on ? 'btn-warning' : 'btn-success') . '">Switch DNSSEC ' . ($on ? 'off' : 'on') . '</button></form>';
+        }
+        return $out . '</div></div>';
+    }
+
+    const MSG_DNSSEC_PENDING = 'Waiting for your registrar. DNSSEC switches off by itself once the DS record is gone there. This can take a day or two.';
+
+    /** PICK-DOMAIN-01 (2.6.0): choose one of the client's own domains, or type one if allowed. */
     private function renderZoneCreate(): string
     {
-        $csrf = $this->csrfToken();
-        $out  = $this->flashHtml();
-        $out .= '<div style="max-width:480px;">'
-            . '<div style="display:flex;justify-content:space-between;margin-bottom:12px;">'
-            .     '<h4 style="margin:0;">Add DNS Zone</h4>'
-            .     '<a href="' . $this->h($this->pageUrl('zones')) . '" class="btn btn-sm btn-link">← Zones</a>'
-            . '</div>'
-            . '<form method="POST" action="">'
-            .     '<input type="hidden" name="pdns_action" value="do-zone-create">'
-            .     '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-            .     '<div class="form-group">'
-            .         '<label>Zone Name (domain)</label>'
-            .         '<input type="text" name="name" class="form-control" placeholder="example.com" required autocomplete="off">'
-            .     '</div>'
-            .     '<button type="submit" class="btn btn-primary">Create Zone</button>'
-            . '</form></div>';
-        return $out;
+        $out = $this->flashHtml() . $this->heading('Add a domain', 'zones', 'Back to your domains');
+        if (!$this->canChange()) {
+            return $out . $this->notice('danger', self::MSG_SUSPENDED);
+        }
+        $any   = $this->optionOn('option14');
+        $own   = $this->ownDomains() ?? [];
+        $typed = $this->typed['zone'] ?? [];
+        if (!$any && $own === []) {
+            return $out . $this->notice('info', self::MSG_NO_DOMAINS);
+        }
+
+        $out .= $this->formOpen('do-zone-create', [], 'zones', 'style="max-width:480px;"');
+        if ($own !== []) {
+            $out .= '<div class="form-group"><label for="pdns-domain">Your domains</label><select id="pdns-domain" name="domain" class="form-control"' . ($any ? '' : ' required') . '>'
+                . '<option value="">' . ($any ? 'Another domain (type it below)' : 'Choose a domain') . '</option>';
+            foreach ($own as $domain) {
+                $out .= '<option value="' . $this->h($domain) . '"' . ($domain === ($typed['domain'] ?? '') ? ' selected' : '') . '>' . $this->h($domain) . '</option>';
+            }
+            $out .= '</select></div>';
+        }
+        if ($any) {
+            $out .= '<div class="form-group"><label for="pdns-name">' . ($own === [] ? 'Domain' : 'Another domain') . '</label>'
+                . '<input id="pdns-name" type="text" name="name" value="' . $this->h($typed['name'] ?? '') . '" class="form-control" placeholder="example.com" autocomplete="off"' . ($own === [] ? ' required' : '') . '></div>';
+        }
+        return $out . '<button type="submit" class="btn btn-primary">Add domain</button></form>';
     }
 
-    /**
-     * Zone import form (BIND-format text input).
-     */
     private function renderZoneImport(): string
     {
-        $csrf     = $this->csrfToken();
-        $id       = $this->subClientId();
-        // PAGE-01: every page, so a zone after the 50th can be picked.
-        $zonesRsp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $id]);
-        $zones    = $zonesRsp['ok'] ? $zonesRsp['data'] : [];
-        $out      = $this->flashHtml();
-
-        $out .= '<div style="max-width:640px;">'
-            . '<div style="display:flex;justify-content:space-between;margin-bottom:12px;">'
-            .     '<h4 style="margin:0;">Import BIND Zone</h4>'
-            .     '<a href="' . $this->h($this->pageUrl('zones')) . '" class="btn btn-sm btn-link">← Zones</a>'
-            . '</div>'
-            . '<form method="POST" action="">'
-            .     '<input type="hidden" name="pdns_action" value="do-zone-import">'
-            .     '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-            .     '<div class="form-group">'
-            .         '<label>Target Zone</label>'
-            .         '<select name="zone_id" class="form-control" required>'
-            .         '<option value="">— Select zone —</option>';
-        foreach ($zones as $zone) {
-            $out .= '<option value="' . $this->h($zone['id'] ?? '') . '">'
-                . $this->h($zone['name'] ?? '') . '</option>';
+        $out = $this->flashHtml() . $this->heading('Import a zone file', 'zones', 'Back to your domains');
+        if (!$this->canChange()) {
+            return $out . $this->notice('danger', self::MSG_SUSPENDED);
         }
-        $out .=     '</select></div>'
-            . '<div class="form-group">'
-            .     '<label>BIND Zone Data</label>'
-            .     '<textarea name="bind" class="form-control" rows="12" maxlength="' . self::IMPORT_MAX_CHARS . '" '
-            .         'placeholder="; paste BIND-format zone text here" required '
-            .         'style="font-family:monospace;font-size:12px;"></textarea>'
-            .     '<small class="text-muted">Maximum 51,200 characters. Depending on the zone\'s DNS server, '
-            .         'records that are not in the file may be replaced, so include every record you want to keep.</small>'
-            . '</div>'
-            . '<button type="submit" class="btn btn-primary">Import</button>'
-            . '</form></div>';
-        return $out;
+        // PAGE-01: every page, so a domain after the 50th can be picked.
+        $resp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $this->subClientId()]);
+        if (!$resp['ok']) {
+            return $out . $this->notice('danger', $this->apiError($resp));
+        }
+        $typed   = $this->typed['import'] ?? [];
+        $options = '<option value="">Choose a domain</option>';
+        foreach ($resp['data'] as $zone) {
+            $id       = (string) ($zone['id'] ?? '');
+            $options .= '<option value="' . $this->h($id) . '"' . ($id === ($typed['zone_id'] ?? '') ? ' selected' : '') . '>' . $this->h($zone['name'] ?? '') . '</option>';
+        }
+        return $out . $this->formOpen('do-zone-import', [], 'zones', 'style="max-width:640px;"')
+            . '<div class="form-group"><label for="pdns-zone">Domain</label><select id="pdns-zone" name="zone_id" class="form-control" required>' . $options . '</select></div>'
+            . '<div class="form-group"><label for="pdns-bind">Zone file (BIND format)</label>'
+            . '<textarea id="pdns-bind" name="bind" class="form-control" rows="12" maxlength="' . self::IMPORT_MAX_CHARS . '" required style="font-family:monospace;font-size:12px;">'
+            . $this->h($typed['bind'] ?? '') . '</textarea>'
+            . '<small class="text-muted">Up to 51,200 characters. Records that are not in the file may be replaced, so include every record you want to keep.</small></div>'
+            . '<button type="submit" class="btn btn-primary">Import</button></form>';
     }
 
-    // ── Mutations ─────────────────────────────────────────────────────────────
+    /** The page behind "Open the full DNS panel": forwards to a fresh sign-in link. */
+    private function renderSignIn(): string
+    {
+        $url = $this->canChange() ? $this->loginUrl() : null;
+        if ($url === null) {
+            $this->flash('error', self::MSG_NO_LOGIN);
+            return $this->renderOverview();
+        }
+        return '<script>window.location.href=' . self::jsString($url) . ';</script>'
+            . '<p>Opening your DNS panel. <a href="' . $this->h($url) . '">Continue</a> if nothing happens.</p>';
+    }
+
+    private function usageCard(string $label, int $used, int $limit, string $note): string
+    {
+        $bar = '';
+        if ($limit > 0) {
+            $pct = min(100, (int) round($used * 100 / $limit));
+            $bar = '<span style="display:block;width:100%;height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden;">'
+                . '<span style="display:block;height:100%;width:' . $pct . '%;background:' . ($pct >= 90 ? '#dc2626' : ($pct >= 75 ? '#f59e0b' : '#0891b2')) . ';"></span></span>';
+        }
+        return '<div style="border:1px solid #e5e7eb;border-radius:6px;padding:12px 16px;min-width:160px;">'
+            . '<div style="font-size:12px;">' . $this->h($label) . '</div>'
+            . '<div style="font-size:22px;font-weight:700;margin:4px 0;">' . $used . ($limit > 0 ? '<span style="font-size:14px;"> of ' . $limit . '</span>' : '') . '</div>'
+            . $bar . ($note !== '' ? '<div style="font-size:12px;">' . $this->h($note) . '</div>' : '') . '</div>';
+    }
+
+    // ── Changes ───────────────────────────────────────────────────────────────
+
+    const MSG_NOT_FOUND = 'We could not find that. It may have been deleted already.';
+
+    /** ZONE-OWN-03: what a customer sees when a domain name is taken. */
+    const MSG_UNAVAILABLE = 'This domain name is unavailable.';
+
+    /** DOMAIN-OWN-01: when no domain can be offered. */
+    const MSG_NO_DOMAINS = 'You have no active domain to add. Register or transfer a domain with us first, or contact support.';
+
+    /** After an accepted change: a new token (FIX-M5), and no edit form or typed text left. */
+    private function changed(string $kind, string $message): void
+    {
+        $this->rotateCsrf();
+        unset($this->get['edit']);
+        $this->typed = [];
+        $this->flash($kind, $message);
+    }
+
+    /** APPROVAL-01 (2.6.0): PanelDNS answers 202 when a person has to approve the change. */
+    private function recordChanged(array $resp, string $done): void
+    {
+        (int) $resp['status'] === 202
+            ? $this->changed('warning', 'Your change was sent for approval. It goes live once it is approved.')
+            : $this->changed('success', $done);
+    }
 
     private function doZoneCreate(): string
     {
-        $name = trim((string) ($_POST['name'] ?? ''));
-        if ($name === '') {
-            $this->flash('error', 'Zone name is required.');
+        $chosen = $this->input($this->post, 'domain');
+        $typed  = $this->input($this->post, 'name');
+        $this->typed['zone'] = ['domain' => $chosen, 'name' => $typed];
+        $refuse = function (string $why): string {
+            $this->flash('error', $why);
             return $this->renderZoneCreate();
+        };
+
+        $entered = $chosen !== '' ? $chosen : $typed;
+        if ($entered === '') {
+            return $refuse('Choose or enter a domain.');
         }
-
-        // FIX-H4: validate zone name — 253 char limit, no consecutive dots, RFC-safe chars.
-        if (
-            strlen($name) > 253
-            || str_contains($name, '..')
-            || !preg_match('/^[a-zA-Z0-9]([a-zA-Z0-9_\-]|\.[a-zA-Z0-9])*$/', $name)
-        ) {
-            $this->flash('error', 'Invalid zone name.');
-            return $this->renderZoneCreate();
+        $name = self::cleanDomain($entered);
+        if ($name === null) {
+            return $refuse('That is not a valid domain name. Enter it like example.com.');
         }
-
-        $id = $this->subClientId();
-
-        // QUOTA-01: pre-flight check — friendly message rather than a raw API error.
-        $summary = $this->api->subClientSummary($id);
-        if ($summary['ok']) {
-            $used  = (int) ($summary['data']['usage']['zones']  ?? 0);
-            $limit = (int) ($summary['data']['limits']['zones'] ?? 0);
-            if ($limit > 0 && $used >= $limit) {
-                $this->flash('error', "You've reached your zone limit ({$used}/{$limit}). Please contact support to upgrade.");
-                return $this->renderZoneCreate();
+        // DOMAIN-OWN-01: whatever the form offered, the name is checked again here.
+        if (!$this->optionOn('option14')) {
+            $own = $this->ownDomains();
+            if ($own === null) {
+                $this->staffLog('a customer of service #' . $this->serviceId() . ' could not add a domain: the client\'s domains cannot be read, and the product does not allow others');
+            }
+            if (!in_array($name, $own ?? [], true)) {
+                return $refuse('You can only add a domain that is active in your account.');
             }
         }
 
-        $resp = $this->api->post('/api/v1/zones', [
-            'name'          => $name,
-            'sub_client_id' => $id,
-        ]);
-
+        $resp = $this->createZone($name);
         if (!$resp['ok']) {
-            $this->flash('error', $this->zoneCreateError($resp, $name));
-            return $this->renderZoneCreate();
+            return $refuse($this->zoneCreateError($resp, $name));
         }
-
-        $this->rotateCsrf();
-        $this->flash('success', 'Zone ' . htmlspecialchars($name, ENT_QUOTES, 'UTF-8') . ' created.');
+        if (!$resp['live']) {
+            // ZONE-SERVER-01: never say it works when nothing answers for it.
+            $this->changed('warning', "{$name} was saved, but is not live yet. Please contact support.");
+        } elseif ($resp['record_problems'] !== []) {
+            $this->changed('warning', "{$name} was added, but not all of its standard records were. Please check its records.");
+        } else {
+            $this->changed('success', "{$name} was added.");
+        }
         return $this->renderZonesList();
     }
 
-    /** ZONE-OWN-03: what a client sees when PanelDNS refuses a zone name as taken. */
-    const MSG_UNAVAILABLE = 'This zone name is unavailable.';
-
     /**
-     * ZONE-OWN-03 (v2.5.2, as paneldns-reseller-whmcs 1.9.5): the client-facing line for a
-     * failed create. A 409 ("Zone already exists.", which can be another customer's zone in
-     * the same org) or a 422 about the name being taken shows only MSG_UNAVAILABLE, so the
-     * client learns nothing about who holds the name; the PanelDNS detail goes to the
-     * error log. Everything else (zone limit, plan restrictions, 5xx via ERR-LEAK-01) is
-     * shown as before.
+     * ZONE-OWN-03: a 409 (which can be another customer's domain) or a 422 about the name
+     * being taken shows only MSG_UNAVAILABLE, so the customer learns nothing about who holds
+     * it. The detail goes to the log.
      */
     private function zoneCreateError(array $resp, string $name): string
     {
         $status = (int) ($resp['status'] ?? 0);
         if ($status === 409 || ($status === 422 && self::isNameConflict($resp))) {
-            error_log('[paneldns-hostbill] zone create refused for service #' . $this->serviceId()
-                . ' (' . $name . '): PanelDNS HTTP ' . $status . ': ' . substr((string) ($resp['error'] ?? '(no message)'), 0, 256));
+            $this->staffLog("{$name} refused for service #" . $this->serviceId() . " (HTTP {$status}): " . ($resp['error'] ?? ''));
             return self::MSG_UNAVAILABLE;
         }
-        return 'Failed to create zone: ' . $this->apiError($resp);
+        return $this->apiError($resp);
     }
 
     /**
-     * A 422 that refuses the name because it is taken or overlaps another zone: a
-     * validation error on `name`, or wording such as "already exists" or "unavailable".
-     * Same test as paneldns-reseller-whmcs's EmbeddedDnsManager::isNameConflict(). The
-     * name's format is checked before the request, so a `name` validation error here is a
-     * conflict, not a typo.
+     * A 422 that refuses the name because it is taken or overlaps another domain: a
+     * validation error on `name`, or wording such as "already exists" or "unavailable". The
+     * name's format is checked before the request, so a `name` error here is a conflict.
      *
      * @internal public for the stub test.
      */
@@ -1607,707 +2254,423 @@ class paneldns extends HostingModule
         );
     }
 
-    /**
-     * EXPORT-01: stream the zone's BIND-format text as a file download.
-     * Must be triggered via GET (?pdns=zone-export&zone=N). Outputs headers
-     * + body and exits; never returns to the client area template.
-     */
-    private function doZoneExport(): string
-    {
-        $zoneId = (int) ($_GET['zone'] ?? 0);
-        if ($zoneId <= 0) {
-            $this->flash('error', 'Zone ID required for export.');
-            return $this->renderZonesList();
-        }
-
-        $zone = $this->fetchOwnZone($zoneId);
-        if (!$zone) {
-            $this->flash('error', 'Zone not found.');
-            return $this->renderZonesList();
-        }
-
-        $resp = $this->api->get("/api/v1/zones/{$zoneId}/export");
-
-        // Export returns text/plain — check HTTP status, not 'ok' (which requires JSON).
-        if (
-            ($resp['status'] ?? 0) < 200
-            || ($resp['status'] ?? 0) >= 300
-            || trim((string) ($resp['raw_body'] ?? '')) === ''
-        ) {
-            $this->flash('error', 'Export failed. The zone may not have a DNS provider configured yet.');
-            return $this->renderZonesList();
-        }
-
-        $zoneName = preg_replace('/[^a-z0-9._-]/i', '_', (string) ($zone['name'] ?? 'zone'));
-        header('Content-Type: text/plain; charset=utf-8');
-        header('Content-Disposition: attachment; filename="' . $zoneName . '.zone"');
-        header('Content-Length: ' . strlen((string) $resp['raw_body']));
-        header('Cache-Control: no-cache, no-store, must-revalidate');
-        echo $resp['raw_body'];
-        exit;
-    }
-
     private function doZoneImport(): string
     {
-        $zoneId   = (int) ($_POST['zone_id'] ?? 0);
-        $bindText = (string) ($_POST['bind'] ?? '');
-
-        if ($zoneId <= 0) { $this->flash('error', 'Pick a zone first.'); return $this->renderZoneImport(); }
-        // SEC-H9: ownership check BEFORE size cap — prevents large payload allocation for non-owned zones.
-        if (!$this->fetchOwnZone($zoneId)) { $this->flash('error', 'Zone not found.'); return $this->renderZoneImport(); }
-        if (trim($bindText) === '') { $this->flash('error', 'Paste BIND-format zone text.'); return $this->renderZoneImport(); }
-        // SEC-M03 / IMPORT-API-01: PanelDNS accepts at most IMPORT_MAX_CHARS characters
-        // (`zone_file` max:51200, counted in characters), so refuse a longer file here.
-        if (mb_strlen($bindText, 'UTF-8') > self::IMPORT_MAX_CHARS) {
-            $this->flash('error', 'Zone file too large (max 51,200 characters).');
+        $zoneId = (int) $this->input($this->post, 'zone_id');
+        $text   = $this->input($this->post, 'bind');
+        $refuse = function (string $why) use ($zoneId): string {
+            $this->typed['import']['zone_id'] = (string) $zoneId;
+            $this->flash('error', $why);
             return $this->renderZoneImport();
+        };
+        // SEC-H9: ownership before anything is done with the text.
+        if ($this->fetchOwnZone($zoneId) === null) {
+            return $refuse($zoneId > 0 ? self::MSG_NOT_FOUND : 'Choose a domain.');
         }
+        if ($text === '') {
+            return $refuse('Paste the text of your zone file.');
+        }
+        // IMPORT-API-01: PanelDNS accepts at most IMPORT_MAX_CHARS characters.
+        if (mb_strlen($text, 'UTF-8') > self::IMPORT_MAX_CHARS) {
+            return $refuse('That zone file is too long. It can have up to 51,200 characters.');
+        }
+        $this->typed['import'] = ['bind' => $text];
 
-        // IMPORT-API-01: the field is `zone_file`. The module sent `bind`, which PanelDNS
-        // does not read, so every import failed validation (422).
-        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['zone_file' => $bindText]);
+        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['zone_file' => $text]);
         if (!$resp['ok']) {
-            $this->flash('error', 'Import failed: ' . $this->apiError($resp));
-            return $this->renderZoneImport();
+            return $refuse($this->apiError($resp));
         }
-
-        // IMPORT-API-01: the reply is `data: null`; there is no imported-record count.
-        $this->rotateCsrf();
-        $this->flash('success', 'Zone file imported.');
-        // Redirect to the records page for the just-imported zone, matching WHMCS behaviour
-        // (EmbeddedDnsManager::doZoneImport() calls redirectTo('records', "&zone={$zoneId}")).
-        $_GET['zone'] = $zoneId;
+        $this->changed('success', 'The zone file was imported.');
+        $this->get['zone'] = (string) $zoneId;
         return $this->renderRecords();
     }
 
     private function doZoneDelete(): string
     {
-        $zoneId = (int) ($_POST['zone_id'] ?? 0);
-        if ($zoneId <= 0 || !$this->fetchOwnZone($zoneId)) {
-            $this->flash('error', 'Zone not found.');
+        $zoneId = (int) $this->input($this->post, 'zone_id');
+        if ($this->fetchOwnZone($zoneId) === null) {
+            $this->flash('error', self::MSG_NOT_FOUND);
             return $this->renderZonesList();
         }
-
         $resp = $this->api->delete("/api/v1/zones/{$zoneId}");
         if (!$resp['ok']) {
-            $this->flash('error', 'Delete failed: ' . $this->apiError($resp));
-            return $this->renderZonesList();
-        }
-
-        $this->rotateCsrf();
-        if (!empty($resp['warning'])) {
-            // DELETE-WARN-01: deleted in PanelDNS, but its DNS server refused; PanelDNS
-            // retries nightly and says so in `warning`. Show it rather than "Zone deleted."
-            $this->flash('warning', 'Zone deleted in PanelDNS, with a warning: ' . (string) $resp['warning']);
+            $this->flash('error', $this->apiError($resp));
+        } elseif ($resp['warning'] !== null) {
+            // DELETE-WARN-01: deleted, but its DNS server refused; PanelDNS tries again nightly.
+            $this->staffLog("domain #{$zoneId} deleted with a warning: " . $resp['warning']);
+            $this->changed('warning', 'The domain was deleted, but it can take up to a day until it stops answering.');
         } else {
-            $this->flash('success', 'Zone deleted.');
+            $this->changed('success', 'The domain was deleted.');
         }
         return $this->renderZonesList();
     }
 
     private function doRecordCreate(): string
     {
-        $zoneId = (int) ($_POST['zone_id'] ?? 0);
-        if (!$this->fetchOwnZone($zoneId)) {
-            $this->flash('error', 'Zone not found.');
+        $zoneId = (int) $this->input($this->post, 'zone_id');
+        if ($this->fetchOwnZone($zoneId) === null) {
+            $this->flash('error', self::MSG_NOT_FOUND);
             return $this->renderZonesList();
         }
-
+        $this->get = ['zone' => (string) $zoneId];
+        $typed     = $this->typedRecord();
+        $this->typed['record-new'] = $typed;
         try {
-            $payload = $this->recordPayloadFromPost();
+            $resp = $this->api->post("/api/v1/zones/{$zoneId}/records", self::recordPayload($typed));
+            $resp['ok'] ? $this->recordChanged($resp, 'The record was added.') : $this->flash('error', $this->apiError($resp));
         } catch (\InvalidArgumentException $e) {
             $this->flash('error', $e->getMessage());
-            return $this->renderRecords();
-        }
-
-        $resp = $this->api->post("/api/v1/zones/{$zoneId}/records", $payload);
-        if (!$resp['ok']) {
-            $this->flash('error', 'Add record failed: ' . $this->apiError($resp));
-        } else {
-            $this->rotateCsrf();
-            $this->flash('success', 'Record added.');
         }
         return $this->renderRecords();
     }
 
     private function doRecordUpdate(): string
     {
-        $zoneId   = (int) ($_POST['zone_id']   ?? 0);
-        $recordId = (int) ($_POST['record_id'] ?? 0);
-
-        if (!$this->fetchOwnZone($zoneId) || $recordId <= 0) {
-            $this->flash('error', 'Record not found.');
+        [$zoneId, $rec] = $this->ownRecord();
+        if ($rec === null) {
             return $this->renderZonesList();
         }
-
-        // FIX-H3: verify the record belongs to this zone before mutating it.
-        $rec = $this->api->get("/api/v1/zones/{$zoneId}/records/{$recordId}");
-        if (!$rec['ok']) {
-            $this->flash('error', 'Record not found.');
-            return $this->renderZonesList();
-        }
-
+        $id        = (int) $rec['id'];
+        $typed     = $this->typedRecord();
+        $this->get = ['zone' => (string) $zoneId, 'edit' => (string) $id];
+        $this->typed['record-' . $id] = $typed;
         try {
-            $payload = $this->recordPayloadFromPost();
+            if (self::recordLock($rec) !== '') {
+                throw new \InvalidArgumentException(self::MSG_LOCKED);
+            }
+            $resp = $this->api->patch("/api/v1/zones/{$zoneId}/records/{$id}", self::recordPayload($typed, (string) ($rec['type'] ?? '')));
+            $resp['ok'] ? $this->recordChanged($resp, 'The record was saved.') : $this->flash('error', $this->apiError($resp));
         } catch (\InvalidArgumentException $e) {
             $this->flash('error', $e->getMessage());
-            return $this->renderRecords();
-        }
-
-        $resp = $this->api->patch("/api/v1/zones/{$zoneId}/records/{$recordId}", $payload);
-        if (!$resp['ok']) {
-            $this->flash('error', 'Update failed: ' . $this->apiError($resp));
-        } else {
-            $this->rotateCsrf();
-            $this->flash('success', 'Record updated.');
         }
         return $this->renderRecords();
     }
 
     private function doRecordDelete(): string
     {
-        $zoneId   = (int) ($_POST['zone_id']   ?? 0);
-        $recordId = (int) ($_POST['record_id'] ?? 0);
-
-        if (!$this->fetchOwnZone($zoneId) || $recordId <= 0) {
-            $this->flash('error', 'Record not found.');
+        [$zoneId, $rec] = $this->ownRecord();
+        if ($rec === null) {
             return $this->renderZonesList();
         }
-
-        // FIX-H3: verify the record belongs to this zone before deleting it.
-        $rec = $this->api->get("/api/v1/zones/{$zoneId}/records/{$recordId}");
-        if (!$rec['ok']) {
-            $this->flash('error', 'Record not found.');
-            return $this->renderZonesList();
+        $this->get = ['zone' => (string) $zoneId];
+        if (self::recordLock($rec) !== '') {
+            $this->flash('error', self::MSG_LOCKED);
+            return $this->renderRecords();
         }
-
-        $resp = $this->api->delete("/api/v1/zones/{$zoneId}/records/{$recordId}");
-        if (!$resp['ok']) {
-            $this->flash('error', 'Delete failed: ' . $this->apiError($resp));
-        } else {
-            $this->rotateCsrf();
-            $this->flash('success', 'Record deleted.');
-        }
+        $resp = $this->api->delete("/api/v1/zones/{$zoneId}/records/" . (int) $rec['id']);
+        $resp['ok'] ? $this->recordChanged($resp, 'The record was deleted.') : $this->flash('error', $this->apiError($resp));
         return $this->renderRecords();
     }
 
     /**
-     * DNSSEC-01: toggle DNSSEC signing on a zone.
+     * FIX-H3: the submitted record, only when its domain is this account's and PanelDNS finds
+     * it in that domain. @return array{0:int, 1:?array}
      */
+    private function ownRecord(): array
+    {
+        $zoneId = (int) $this->input($this->post, 'zone_id');
+        $id     = (int) $this->input($this->post, 'record_id');
+        $rec    = null;
+        if ($id > 0 && $this->fetchOwnZone($zoneId) !== null) {
+            $resp = $this->api->get("/api/v1/zones/{$zoneId}/records/{$id}");
+            $rec  = $resp['ok'] && is_array($resp['data']) && (int) ($resp['data']['id'] ?? 0) === $id ? $resp['data'] : null;
+        }
+        if ($rec === null) {
+            $this->flash('error', self::MSG_NOT_FOUND);
+        }
+        return [$zoneId, $rec];
+    }
+
     private function doDnssecToggle(): string
     {
-        $zoneId = (int) ($_POST['zone_id'] ?? 0);
-        if (!$this->fetchOwnZone($zoneId)) {
-            $this->flash('error', 'Zone not found.');
+        $zoneId = (int) $this->input($this->post, 'zone_id');
+        if ($this->fetchOwnZone($zoneId) === null) {
+            $this->flash('error', self::MSG_NOT_FOUND);
             return $this->renderZonesList();
         }
+        $this->get = ['zone' => (string) $zoneId];
+        $enable    = $this->input($this->post, 'enable') === '1';
+        if (!$enable && $this->input($this->post, 'ds_removed') !== '1') {
+            $this->flash('error', 'Remove the DS record at your registrar first, then tick the box to confirm. DNSSEC is still on.');
+            return $this->renderRecords();
+        }
 
-        $enable = isset($_POST['enable']) && (string) $_POST['enable'] === '1';
-        $resp   = $this->api->post("/api/v1/zones/{$zoneId}/dnssec", ['enable' => $enable]);
-
+        $resp = $this->api->post("/api/v1/zones/{$zoneId}/dnssec", ['enable' => $enable]);
         if (!$resp['ok']) {
-            $this->flash('error', 'DNSSEC ' . ($enable ? 'enable' : 'disable') . ' failed: ' . $this->apiError($resp));
+            $this->flash('error', $this->apiError($resp));
+        } elseif ($enable) {
+            $this->changed('success', 'DNSSEC is on. To finish, give the DS record below to your registrar.');
+        } elseif (!empty($resp['data']['disable_pending']) || !empty($resp['data']['enabled'])) {
+            // DNSSEC-OFF-01: it stays signed until the registrar has dropped the DS record.
+            $this->changed('warning', self::MSG_DNSSEC_PENDING);
         } else {
-            $this->rotateCsrf();
-            $this->flash(
-                'success',
-                $enable
-                    ? 'DNSSEC enabled. Add the DS records shown below to your domain registrar to complete setup.'
-                    : 'DNSSEC disabled.'
-            );
+            $this->changed('success', 'DNSSEC is off.');
         }
         return $this->renderRecords();
     }
 
-    /**
-     * SSO redirect from within the client area (GET ?pdns=sso).
-     * Uses JavaScript window.location since we are returning HTML — cannot
-     * issue a real 302 from inside clientArea() without exiting.
-     */
-    private function doClientSsoRedirect(): string
+    /** EXPORT-01: the zone file as a download; a page with a message when that fails. */
+    private function doZoneExport(): string
     {
-        $id   = $this->subClientId();
-        $resp = $this->api->mintSubClientSsoToken($id);
-
-        if (self::isSsoRefusedPlatformAdmin($resp)) {
-            error_log('[paneldns-hostbill] client-area SSO refused for sub-client #' . $id
-                . ': PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin).');
-            $this->flash('error', self::SSO_REFUSED_CLIENT_MESSAGE);
-            return $this->renderOverview();
+        $file = $this->zoneFile((int) $this->input($this->get, 'zone'));
+        if ($file === null) {
+            $this->flash('error', 'This domain cannot be exported right now. Please try again, or contact support.');
+            return $this->renderZonesList();
         }
-
-        if (
-            $resp['ok']
-            && !empty($resp['data']['login_url'])
-            && str_starts_with((string) ($resp['data']['login_url'] ?? ''), 'https://')
-        ) {
-            $url = $this->h($resp['data']['login_url']);
-            return '<script>window.location.href="' . $url . '";</script>'
-                . '<p>Redirecting to PanelDNS portal…</p>'
-                . '<p><a href="' . $url . '">Click here if not redirected automatically</a>.</p>';
-        }
-
-        $this->flash('error', 'Could not generate portal login link. Please try again or contact support.');
-        return $this->renderOverview();
+        return $this->sendFile($file['name'], $file['text']);
     }
 
-    // ── Drift sync ────────────────────────────────────────────────────────────
-
-    /**
-     * Drift-sync check: compare PanelDNS sub-client statuses against the
-     * caller-supplied HostBill service status map and report mismatches.
-     *
-     * Wire this into HostBill's Task Scheduler to run nightly or hourly.
-     * Pass the service map via $this->options['drift_sync_map']:
-     *
-     *   [
-     *     ['sub_client_id' => 123, 'status' => 'Active'],
-     *     ['sub_client_id' => 456, 'status' => 'Suspended'],
-     *   ]
-     *
-     * @return array{
-     *   checked: int,
-     *   mismatched: list<array{sub_client_id: int, hb_status: string, pdns_status: string}>
-     * }
-     */
-    public function driftSync(): array
+    /** @return array{name:string, text:string}|null this account's domain as a zone file */
+    private function zoneFile(int $zoneId): ?array
     {
-        $map = $this->options['drift_sync_map'] ?? [];
-        if (!is_array($map) || empty($map)) {
-            return ['checked' => 0, 'mismatched' => []];
+        $zone = $this->fetchOwnZone($zoneId);
+        if ($zone === null) {
+            return null;
         }
-
-        $checked    = 0;
-        $mismatched = [];
-
-        foreach ($map as $entry) {
-            $scId     = (int)   ($entry['sub_client_id'] ?? 0);
-            $hbStatus = strtolower(trim((string) ($entry['status'] ?? '')));
-            if ($scId <= 0 || $hbStatus === '') continue;
-            if (!$this->api) continue;
-
-            $resp = $this->api->subClientSummary($scId);
-            if (!$resp['ok']) continue;
-
-            $checked++;
-            $pdnsStatus = strtolower((string) ($resp['data']['sub_client']['status'] ?? ''));
-
-            // Mismatch: PanelDNS says suspended but HostBill considers active, or vice versa.
-            if (
-                ($hbStatus === 'active'    && $pdnsStatus === 'suspended')
-                || ($hbStatus === 'suspended' && $pdnsStatus === 'active')
-            ) {
-                $mismatched[] = [
-                    'sub_client_id' => $scId,
-                    'hb_status'     => $hbStatus,
-                    'pdns_status'   => $pdnsStatus,
-                ];
-            }
+        // The answer is text, not JSON, so `ok` says nothing here.
+        $resp = $this->api->get("/api/v1/zones/{$zoneId}/export");
+        if ((int) $resp['status'] !== 200 || trim($resp['raw_body']) === '' || str_starts_with(ltrim($resp['raw_body']), '{')) {
+            $this->staffLog("export of domain #{$zoneId} failed: " . ($resp['error'] ?? 'no zone file in the answer') . ' (HTTP ' . (int) $resp['status'] . ')');
+            return null;
         }
-
-        return ['checked' => $checked, 'mismatched' => $mismatched];
-    }
-
-    // ── Domain lifecycle hooks ────────────────────────────────────────────────
-
-    /**
-     * DOMAIN-02: auto-delete the DNS zone when a domain is terminated.
-     * HostBill calls this method (if it exists) on domain termination.
-     *
-     * Gated on option10 ("Auto-Delete Zone on Domain Expiry"). Non-fatal —
-     * zone deletion failure must never block the billing-level domain termination.
-     */
-    public function terminateDomain(): bool
-    {
-        if (empty($this->options['option10']['value'])) {
-            return true; // feature disabled — no-op
-        }
-
-        if (!$this->api) {
-            return true; // can't reach PanelDNS — best-effort, return success
-        }
-
-        $domain = trim((string) ($this->account_details['domain'] ?? ''));
-        if ($domain === '') {
-            return true;
-        }
-
-        $this->doAutoDeleteZone($domain);
-        return true;
-    }
-
-    /**
-     * DOMAIN-01 helper: create a zone on PanelDNS for this sub-client.
-     *
-     * Validates the domain name (253 char limit, no consecutive dots, RFC chars)
-     * then calls POST /api/v1/zones. Non-fatal — logs errors without throwing.
-     */
-    private function doAutoCreateZone(string $domain): bool
-    {
-        $subClientId = $this->subClientId();
-        if ($subClientId <= 0) {
-            error_log('[paneldns-hostbill] doAutoCreateZone: no sub_client_id for domain ' . $domain);
-            return false;
-        }
-
-        // ZONE-VALID-01: mirrors DnsManagerValidator zone name checks.
-        if (
-            strlen($domain) > 253
-            || str_contains($domain, '..')
-            || !preg_match('/^[a-zA-Z0-9]([a-zA-Z0-9_\-]|\.[a-zA-Z0-9])*$/', $domain)
-        ) {
-            error_log('[paneldns-hostbill] doAutoCreateZone: invalid domain "' . $domain . '"');
-            return false;
-        }
-
-        try {
-            $resp = $this->api->post('/api/v1/zones', [
-                'name'          => $domain,
-                'sub_client_id' => $subClientId,
-            ]);
-
-            if (!$resp['ok']) {
-                error_log('[paneldns-hostbill] doAutoCreateZone: API error for "' . $domain . '": '
-                    . ($resp['error'] ?? 'unknown'));
-                return false;
-            }
-
-            return true;
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] doAutoCreateZone exception for "' . $domain . '": ' . get_class($e));
-            return false;
-        }
-    }
-
-    /**
-     * DOMAIN-02 helper: find and delete the zone for this sub-client.
-     *
-     * Calls GET /api/v1/zones?name={domain}&sub_client_id={id} to locate the zone, then
-     * DELETE /api/v1/zones/{id}. Non-fatal.
-     *
-     * ZONE-LOOKUP-01 (v2.5.2): `name` is PanelDNS's exact, case-insensitive match
-     * (ZoneController::index lower-cases it). The module sent `search`, a substring match,
-     * with `per_page=5`, which /zones ignores (fixed 50 per page): with more than 50 zones
-     * containing the domain (example.com inside sub.example.com, myexample.com, …) the
-     * exact zone could be off the first page and the delete was silently skipped. A failed
-     * lookup is now logged and reported, not treated as "already gone".
-     */
-    private function doAutoDeleteZone(string $domain): bool
-    {
-        $subClientId = $this->subClientId();
-        if ($subClientId <= 0) {
-            error_log('[paneldns-hostbill] doAutoDeleteZone: no sub_client_id for domain ' . $domain);
-            return false;
-        }
-
-        try {
-            $search = $this->api->get('/api/v1/zones', [
-                'name'          => strtolower($domain),
-                'sub_client_id' => $subClientId,
-            ]);
-
-            if (!$search['ok']) {
-                error_log('[paneldns-hostbill] doAutoDeleteZone: zone lookup failed for "' . $domain . '": '
-                    . ($search['error'] ?? 'unknown'));
-                return false;
-            }
-            if (empty($search['data']) || !is_array($search['data'])) {
-                return true; // no such zone: already gone
-            }
-
-            // Belt and braces: the exact name, and this sub-client's zone.
-            $zoneId = 0;
-            foreach ($search['data'] as $z) {
-                if (is_array($z)
-                    && strtolower((string) ($z['name'] ?? '')) === strtolower($domain)
-                    && (int) ($z['sub_client_id'] ?? 0) === $subClientId) {
-                    $zoneId = (int) ($z['id'] ?? 0);
-                    break;
-                }
-            }
-
-            if ($zoneId <= 0) {
-                return true; // not found — already gone
-            }
-
-            $resp = $this->api->delete("/api/v1/zones/{$zoneId}");
-            if (!$resp['ok'] && ($resp['status'] ?? 0) !== 404) {
-                error_log('[paneldns-hostbill] doAutoDeleteZone: API error for "' . $domain . '": '
-                    . ($resp['error'] ?? 'unknown'));
-                return false;
-            }
-
-            return true;
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] doAutoDeleteZone exception for "' . $domain . '": ' . get_class($e));
-            return false;
-        }
-    }
-
-    // ── Client profile sync ───────────────────────────────────────────────────
-
-    /**
-     * CLIENT-SYNC-01: push HostBill client profile updates to PanelDNS.
-     * HostBill calls this method (if it exists) whenever a client profile is updated.
-     *
-     * Builds a PATCH payload from the client's name and locale, and calls
-     * PATCH /api/v1/sub-clients/{id}, addressed by the stored sub-client ID only.
-     * Non-fatal — always returns true; errors are logged but do not interrupt the
-     * HostBill save flow.
-     *
-     * SEC-LINK-01: the email is deliberately NOT sent. It is the sub-client's login
-     * identity, HostBill does not verify a changed client email, and PanelDNS keeps
-     * the Reseller API PATCH email-free for the same reason (it ignored the field).
-     * Change a sub-client's email in PanelDNS itself.
-     *
-     * Mirrors PanelDnsResellerHooks::onClientEdit() from the WHMCS module.
-     */
-    public function updateClient(): bool
-    {
-        if (!$this->api) {
-            return true; // no connection — best-effort
-        }
-
-        $subClientId = $this->subClientId();
-        if ($subClientId <= 0) {
-            return true; // not yet provisioned — nothing to sync
-        }
-
-        // Build name: prefer firstname + lastname; fall back to company name.
-        $firstName = trim((string) ($this->client_data['firstname'] ?? ''));
-        $lastName  = trim((string) ($this->client_data['lastname']  ?? ''));
-        $company   = trim((string) ($this->client_data['company']   ?? ''));
-        $name      = trim($firstName . ' ' . $lastName);
-        if ($name === '') $name = $company;
-        if ($name === '') $name = (string) ($this->client_data['email'] ?? '');
-
-        $locale = $this->resolveLocale((string) ($this->client_data['language'] ?? ''));
-
-        $patch = array_filter([
-            'name'   => $name  !== '' ? $name  : null,
-            'locale' => $locale !== '' ? $locale : null,
-        ], fn ($v) => $v !== null);
-
-        if (empty($patch)) {
-            return true;
-        }
-
-        try {
-            $resp = $this->api->patch("/api/v1/sub-clients/{$subClientId}", $patch);
-            if (!$resp['ok']) {
-                error_log('[paneldns-hostbill] updateClient: PATCH failed for sub-client #' . $subClientId
-                    . ': ' . ($resp['error'] ?? 'unknown'));
-            }
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] updateClient exception for sub-client #' . $subClientId . ': ' . get_class($e));
-        }
-
-        return true; // always non-fatal
-    }
-
-    /**
-     * CLIENT-SYNC-02: map HostBill language names to ISO 639-1 locale codes.
-     * HostBill stores language as a full English name (e.g. "English", "Spanish").
-     * PanelDNS expects an ISO code (e.g. "en", "es").
-     */
-    private function resolveLocale(string $language): string
-    {
-        $map = [
-            'english'    => 'en',
-            'spanish'    => 'es',
-            'french'     => 'fr',
-            'german'     => 'de',
-            'portuguese' => 'pt',
-            'chinese'    => 'zh',
-            'italian'    => 'it',
-            'dutch'      => 'nl',
-            'russian'    => 'ru',
-            'japanese'   => 'ja',
-            'arabic'     => 'ar',
-            'polish'     => 'pl',
-            'turkish'    => 'tr',
-            'swedish'    => 'sv',
-            'norwegian'  => 'no',
-            'danish'     => 'da',
-            'finnish'    => 'fi',
-            'czech'      => 'cs',
-            'hungarian'  => 'hu',
-            'romanian'   => 'ro',
+        return [
+            'name' => preg_replace('/[^a-z0-9._-]/i', '_', (string) ($zone['name'] ?? 'zone')) . '.zone',
+            // BRAND-01: older PanelDNS versions name themselves in a comment.
+            'text' => (string) preg_replace('/^;[ \t]*Generated by PanelDNS[^\r\n]*(\r?\n|$)/mi', '', $resp['raw_body']),
         ];
-
-        $key = strtolower(trim($language));
-        // If it's already an ISO code (2 letters), pass through.
-        if (preg_match('/^[a-z]{2}(-[a-zA-Z]{2,4})?$/', $key)) {
-            return $key;
-        }
-        return $map[$key] ?? '';
     }
 
-    // ── Account discovery ─────────────────────────────────────────────────────
+    protected function sendFile(string $name, string $text): string
+    {
+        header('Content-Type: text/plain; charset=utf-8');
+        header('Content-Disposition: attachment; filename="' . $name . '"');
+        header('Content-Length: ' . strlen($text));
+        header('Cache-Control: no-cache, no-store, must-revalidate');
+        header('X-Content-Type-Options: nosniff');
+        echo $text;
+        exit;
+    }
+
+    // ── Records ───────────────────────────────────────────────────────────────
+
+    const TTL_DEFAULT = 3600;
+
+    /** Record types a customer can add => an example value. */
+    const RECORD_TYPES = [
+        'A'     => '203.0.113.10',
+        'AAAA'  => '2001:db8::10',
+        'CNAME' => 'shop.example.com',
+        'MX'    => 'mail.example.com',
+        'TXT'   => 'v=spf1 include:example.com ~all',
+        'NS'    => 'ns1.example.com',
+        'SRV'   => '5 5060 sip.example.com (weight, port, server)',
+        'CAA'   => '0 issue "letsencrypt.org"',
+        'PTR'   => 'host.example.com',
+        'TLSA'  => '3 1 1 followed by the certificate hash',
+        'SSHFP' => '4 2 followed by the key hash',
+        'HTTPS' => '1 . alpn="h2,h3"',
+        'NAPTR' => '100 10 "u" "E2U+sip" "!^.*$!sip:info@example.com!" .',
+    ];
+
+    /** The types with a separate priority. */
+    const PRIORITY_TYPES = ['MX', 'SRV'];
+
+    const MSG_LOCKED = 'This record is locked and cannot be changed here. Contact support if you need it changed.';
+
+    /** RECORD-LOCK-01 (2.6.0): why a record cannot be changed here, or ''. */
+    private static function recordLock(array $rec): string
+    {
+        if (!empty($rec['read_only'])) {
+            return 'Managed for you. Contact support to change it.';
+        }
+        if (!empty($rec['is_protected'])) {
+            return strtoupper((string) ($rec['type'] ?? '')) === 'NS'
+                ? 'Locked: your domain needs this record to work.'
+                : 'Locked. Contact support to change it.';
+        }
+        return '';
+    }
+
+    /** What the customer entered in a record form. @return array<string,string> */
+    private function typedRecord(): array
+    {
+        $typed = [];
+        foreach (['name', 'type', 'content', 'ttl', 'priority'] as $key) {
+            if (is_scalar($this->post[$key] ?? null)) {
+                $typed[$key] = mb_substr($this->input($this->post, $key), 0, 5000, 'UTF-8');
+            }
+        }
+        return $typed;
+    }
 
     /**
-     * LIST-ACCOUNTS-01: fetch all sub-clients from PanelDNS for import/discovery.
-     * HostBill calls this for account listing / import from a live server.
+     * RECORD-FORM-01: what to send to PanelDNS for a record someone entered. SEC-M02: only
+     * listed types, and the value is checked by type so a mistake is explained; PanelDNS
+     * checks everything again.
      *
-     * PAGE-01: pages GET /api/v1/sub-clients by the API's own `meta` (page, per_page,
-     * total) through PanelDnsApiHb::getAllPages(), up to 100 pages (5,000 sub-clients).
-     * It used to send per_page=100 and stop on a page shorter than 100 rows; the server
-     * pages at a fixed 50 and ignores per_page, so only the first 50 were ever listed.
-     * Returns an array in HostBill's expected format: each row has username, domain,
-     * plan, status.
-     *
-     * Mirrors ListAccounts() in the WHMCS provisioning module.
-     *
-     * SEC-LINK-01: discovery only. The rows carry no Sub-client ID, so an account
-     * imported from this list stays unlinked (subClientId() = 0: no SSO, no DNS
-     * access) until an admin enters its Sub-client ID by hand. Bulk Sync no longer
-     * completes that link by email, so nothing here attaches a HostBill account to
-     * an existing sub-client because the emails match.
-     *
-     * @return array<int, array{username: string, domain: string, plan: string, status: string}>
+     * @param array   $in         untrusted: name, type, content, ttl, priority
+     * @param ?string $storedType the type of the record that is edited, null for a new one
+     * @throws \InvalidArgumentException with a message for the customer
      */
-    public function getAccounts(): array
+    private static function recordPayload(array $in, ?string $storedType = null): array
     {
-        if (!$this->api) {
-            return [];
+        $text   = static fn (string $key): string => is_scalar($in[$key] ?? null) ? trim((string) $in[$key]) : '';
+        $type   = strtoupper($text('type'));
+        // RECORD-LOCK-01: a type the form does not know stays as it is: it is not sent, and
+        // PATCH keeps what is not sent.
+        $keep = $storedType !== null && !isset(self::RECORD_TYPES[strtoupper($storedType)]);
+        if (!$keep && !isset(self::RECORD_TYPES[$type])) {
+            throw new \InvalidArgumentException('Choose a record type from the list.');
         }
 
-        try {
-            $resp = $this->api->getAllPages('/api/v1/sub-clients');
-        } catch (\Throwable $e) {
-            error_log('[paneldns-hostbill] getAccounts: API exception: ' . get_class($e));
-            return [];
+        $name = $text('name') !== '' ? $text('name') : '@';
+        if (strlen($name) > 253 || preg_match('/[\x00-\x20\x7F]/', $name)) {
+            throw new \InvalidArgumentException('That name is too long or has characters a name cannot have.');
+        }
+        $content = $text('content');
+        if ($content === '') {
+            throw new \InvalidArgumentException('Enter a value.');
+        }
+        if (strlen($content) > 4096 || preg_match('/[\x00-\x1F\x7F]/', $content)) {
+            throw new \InvalidArgumentException('That value is too long, or has line breaks in it.');
+        }
+        if (!$keep && ($problem = self::valueProblem($type, $content)) !== null) {
+            throw new \InvalidArgumentException($problem);
         }
 
-        // As before, a failure part-way returns the rows read so far.
-        if (!$resp['ok']) {
-            error_log('[paneldns-hostbill] getAccounts: listing stopped early: ' . ($resp['error'] ?? 'API error'));
+        $ttl     = $text('ttl') !== '' ? (int) $text('ttl') : self::TTL_DEFAULT;
+        $payload = ['name' => $name, 'type' => $type, 'content' => $content, 'ttl' => min(86400, max(60, $ttl))];
+        if ($keep) {
+            unset($payload['type']);
+        } elseif (in_array($type, self::PRIORITY_TYPES, true)) {
+            if (!ctype_digit($text('priority')) || (int) $text('priority') > 65535) {
+                throw new \InvalidArgumentException("{$type} records need a priority: a number from 0 to 65535, for example 10.");
+            }
+            $payload['priority'] = (int) $text('priority');
+        } elseif ($storedType !== null) {
+            // PRIORITY-CLEAR-01 (2.6.0): PATCH keeps what is not sent, so an MX record changed
+            // to another type kept its priority.
+            $payload['priority'] = null;
         }
-        if ($resp['truncated']) {
-            error_log('[paneldns-hostbill] getAccounts: more than ' . PanelDnsApiHb::MAX_PAGES . ' pages; the rest were not listed.');
+        return $payload;
+    }
+
+    /** What is wrong with a value of this type, for the customer; null when it looks right. */
+    private static function valueProblem(string $type, string $content): ?string
+    {
+        $isIp = filter_var($content, FILTER_VALIDATE_IP) !== false;
+        $host = !$isIp && strlen($content) <= 254 && !str_contains($content, '..')
+            && preg_match('/^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?\.?$/D', $content) === 1;
+        $ok = match ($type) {
+            'A'     => filter_var($content, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false,
+            'AAAA'  => filter_var($content, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false,
+            'CNAME', 'NS', 'PTR', 'MX' => $host,
+            'SRV'   => preg_match('/^\d{1,5}\s+\d{1,5}\s+(\.|[A-Za-z0-9._-]+)$/D', $content) === 1,
+            'CAA'   => preg_match('/^\d{1,3}\s+[A-Za-z0-9]+\s+"[^"]*"$/D', $content) === 1,
+            'TLSA'  => preg_match('/^[0-3]\s+[01]\s+[0-2]\s+[0-9A-Fa-f]{4,}$/D', $content) === 1,
+            'SSHFP' => preg_match('/^[1-46]\s+[12]\s+[0-9A-Fa-f]{40,128}$/D', $content) === 1,
+            default => true,
+        };
+        if ($ok) {
+            return null;
         }
+        return match ($type) {
+            'A'     => 'Enter an IPv4 address, like 203.0.113.10.',
+            'AAAA'  => 'Enter an IPv6 address, like 2001:db8::10.',
+            'CNAME', 'NS', 'PTR', 'MX' => 'Enter a full name, like host.example.com, without http:// and without spaces.',
+            default => "That is not a complete {$type} value. Example: " . self::RECORD_TYPES[$type],
+        };
+    }
 
-        $accounts = [];
-        foreach ($resp['data'] as $sc) {
-            $accounts[] = [
-                // HostBill uses 'username' as the unique identifier column.
-                'username' => (string) ($sc['email'] ?? ''),
-                // 'domain' is used as the display name / label in HostBill.
-                'domain'   => (string) ($sc['name'] ?? ''),
-                // 'plan' maps to the zone limit so admins can see the quota tier.
-                'plan'     => (string) ($sc['zone_limit'] ?? ''),
-                // 'status' maps to active/suspended directly.
-                'status'   => (string) ($sc['status'] ?? 'active'),
-            ];
+    // ── What a customer reads ─────────────────────────────────────────────────
+
+    const MSG_SERVER_ERROR = 'The DNS server could not complete this request. Please try again later.';
+    const MSG_REFUSED      = 'We could not make this change. Check what you entered, or contact support.';
+    const MSG_BUSY         = 'That was a lot of requests in a short time. Please wait a minute and try again.';
+
+    /** Words that belong to PanelDNS or the reseller, never to a customer. */
+    const JARGON = '/panel\s*dns|sub-?client|organi[sz]ation|\borg\b|scope|token|\bapi\b|provider|platform|reseller|tenant|bearer|unauthenticated|unauthorized|quota|\bHTTP\b/i';
+
+    /** A known PanelDNS message => what the customer reads. $1 is taken from the match. */
+    const MESSAGES = [
+        '/sub-client zone limit reached\s*\(\d+\/(\d+)\)/i' => 'You have used all $1 domains in your plan.',
+        '/sub-client zone limit/i'                          => 'You have used all the domains in your plan.',
+        '/zone limit reached/i'                             => 'We cannot add another domain right now. Please contact support.',
+        '/record limit.*?\((\d+) records/i'                 => 'A domain can have up to $1 records in your plan. Delete some you no longer need first.',
+        '/record limit/i'                                   => 'This domain has reached the number of records in your plan. Delete some you no longer need first.',
+        "/record type '([A-Z0-9]{1,12})' is not allowed/i"  => '$1 records are not available for this domain.',
+        '/has ALIAS records/i'                              => 'This domain has ALIAS records, which do not work with DNSSEC. Replace them with A or AAAA records first.',
+        '/protected|read-?only/i'                           => self::MSG_LOCKED,
+        '/suspended|frozen|freeze/i'                        => 'DNS changes are paused for this domain right now. Please contact support.',
+        '/need approval/i'                                  => 'Changes to your DNS need approval, so a file cannot be imported. Add the records one at a time instead.',
+        '/similar name is being created/i'                  => 'A similar name is being added right now. Please try again in a moment.',
+        '/is not permitted|public suffix|reverse zones|shared .*nameservers|classless reverse/i'
+                                                            => 'This name cannot be added here. Contact support if you need it.',
+        '/dnssec is not available/i'                        => 'DNSSEC is not available for this domain.',
+        '/no provider|provider not found/i'                 => 'This domain is saved but not live yet, so this cannot be done. Please contact support.',
+        '/contains no records/i'                            => 'That file has no records to import.',
+        '/MX records require a priority/i'                  => 'MX records need a priority, for example 10.',
+        '/server not found/i'                               => 'We cannot add this domain right now. Please contact support.',
+    ];
+
+    private function apiError(array $resp): string
+    {
+        return self::clientError($resp, self::MSG_REFUSED, 'service#' . $this->serviceId());
+    }
+
+    /**
+     * ERR-LEAK-01 / BRAND-01: the text a CUSTOMER may see for a failed PanelDNS call. The
+     * original always goes to the log.
+     *
+     * No answer or a 5xx (which can name hosts and paths): MSG_SERVER_ERROR. A known message:
+     * the customer's words for it. An unknown one is shown only when it is about what was
+     * typed: no 401 or 403, and no word from JARGON.
+     *
+     * @internal public for the stub test.
+     */
+    public static function clientError(array $resp, string $fallback, string $context = 'client'): string
+    {
+        $status = (int) ($resp['status'] ?? 0);
+        $detail = html_entity_decode((string) ($resp['error'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        error_log("[paneldns-hostbill] customer request refused ({$context}, HTTP {$status}): "
+            . mb_substr((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $detail), 0, 1000, 'UTF-8'));
+
+        if ($status === 0 || $status >= 500) {
+            return self::MSG_SERVER_ERROR;
         }
-
-        return $accounts;
+        if ($status === 429) {
+            return self::MSG_BUSY;
+        }
+        if (($resp['reason'] ?? null) === 'duplicate_record') {
+            return 'This domain already has that record.';
+        }
+        foreach (self::MESSAGES as $pattern => $text) {
+            if (preg_match($pattern, $detail, $m) === 1) {
+                return str_replace('$1', $m[1] ?? '', $text);
+            }
+        }
+        if ($status === 404) {
+            return self::MSG_NOT_FOUND;
+        }
+        if (trim($detail) === '' || $status === 401 || $status === 403 || preg_match(self::JARGON, $detail) === 1) {
+            return $fallback;
+        }
+        return mb_substr((string) preg_replace(
+            ['/\bRecord content\b/', '/\bRecord name\b/', '/\bcontent must\b/', '/\bzone file\b/i', '/\bzone\b/', '/\bZone\b/'],
+            ['The value', 'The name', 'value must', 'file', 'domain', 'Domain'],
+            $detail
+        ), 0, 256, 'UTF-8');
     }
 
-    // ── HTML component helpers ────────────────────────────────────────────────
-
-    private function usageCard(string $label, int $used, int $limit): string
-    {
-        $limitStr = $limit > 0 ? (string) $limit : '∞';
-        $bar      = $this->progressBar($used, $limit);
-        return '<div style="border:1px solid #e5e7eb;border-radius:6px;padding:12px 16px;min-width:160px;">'
-            . '<div style="font-size:11px;color:#6b7280;text-transform:uppercase;letter-spacing:.05em;">'
-            .     $this->h($label)
-            . '</div>'
-            . '<div style="font-size:22px;font-weight:700;margin:4px 0;">'
-            .     $this->h((string) $used)
-            .     '<span style="font-size:14px;color:#9ca3af;">/' . $this->h($limitStr) . '</span>'
-            . '</div>'
-            . $bar
-            . '</div>';
-    }
-
-    private function progressBar(int $used, int $limit): string
-    {
-        if ($limit <= 0) return '';
-        $pct   = min(100, (int) round($used * 100 / $limit));
-        $color = $pct >= 90 ? '#dc2626' : ($pct >= 75 ? '#f59e0b' : '#0891b2');
-        return ' <span style="display:inline-block;width:80px;height:8px;background:#e5e7eb;border-radius:4px;vertical-align:middle;overflow:hidden;">'
-            . '<span style="display:block;height:100%;width:' . $pct . '%;background:' . $color . ';border-radius:4px;"></span>'
-            . '</span>'
-            . ' <span style="color:#6b7280;font-size:11px;">' . $pct . '%</span>';
-    }
-
-    private function recordAddFormHtml(int $zoneId, string $csrf): string
-    {
-        $types    = ['A','AAAA','CNAME','MX','TXT','NS','SRV','CAA','PTR','TLSA','SSHFP','HTTPS','NAPTR'];
-        $typeOpts = implode('', array_map(fn ($t) => '<option>' . $this->h($t) . '</option>', $types));
-
-        return '<div style="display:grid;grid-template-columns:1fr 90px 1fr 80px 70px auto;gap:6px;align-items:end;">'
-            . '<form method="POST" action="" style="display:contents;">'
-            .   '<input type="hidden" name="pdns_action" value="do-record-create">'
-            .   '<input type="hidden" name="zone_id" value="' . $this->h($zoneId) . '">'
-            .   '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-            .   '<div><label style="font-size:11px;display:block;margin-bottom:2px;">Name</label>'
-            .       '<input type="text" name="name" value="@" class="form-control input-sm" required></div>'
-            .   '<div><label style="font-size:11px;display:block;margin-bottom:2px;">Type</label>'
-            .       '<select name="type" class="form-control input-sm">' . $typeOpts . '</select></div>'
-            .   '<div><label style="font-size:11px;display:block;margin-bottom:2px;">Content</label>'
-            .       '<input type="text" name="content" class="form-control input-sm" required></div>'
-            .   '<div><label style="font-size:11px;display:block;margin-bottom:2px;">TTL</label>'
-            .       '<input type="number" name="ttl" value="3600" min="60" class="form-control input-sm"></div>'
-            .   '<div><label style="font-size:11px;display:block;margin-bottom:2px;">Prio</label>'
-            .       '<input type="number" name="priority" value="" class="form-control input-sm"></div>'
-            .   '<div><button type="submit" class="btn btn-sm btn-primary">Add</button></div>'
-            . '</form>'
-            . '</div>';
-    }
-
-    private function recordEditFormHtml(int $zoneId, array $rec, string $csrf): string
-    {
-        $rid      = (int) ($rec['id'] ?? 0);
-        $types    = ['A','AAAA','CNAME','MX','TXT','NS','SRV','CAA','PTR','TLSA','SSHFP','HTTPS','NAPTR'];
-        $current  = strtoupper((string) ($rec['type'] ?? 'A'));
-        $typeOpts = implode('', array_map(
-            fn ($t) => '<option' . ($t === $current ? ' selected' : '') . '>' . $this->h($t) . '</option>',
-            $types
-        ));
-        $cancelUrl = $this->pageUrl('records') . '&zone=' . $zoneId;
-
-        return '<div style="display:grid;grid-template-columns:1fr 90px 1fr 80px 70px auto;gap:6px;align-items:end;">'
-            . '<form method="POST" action="" style="display:contents;">'
-            .   '<input type="hidden" name="pdns_action" value="do-record-update">'
-            .   '<input type="hidden" name="zone_id" value="' . $this->h($zoneId) . '">'
-            .   '<input type="hidden" name="record_id" value="' . $this->h($rid) . '">'
-            .   '<input type="hidden" name="csrf" value="' . $this->h($csrf) . '">'
-            .   '<div><label style="font-size:11px;">Name</label>'
-            .       '<input type="text" name="name" value="' . $this->h($rec['name'] ?? '@') . '" class="form-control input-sm" required></div>'
-            .   '<div><label style="font-size:11px;">Type</label>'
-            .       '<select name="type" class="form-control input-sm">' . $typeOpts . '</select></div>'
-            .   '<div><label style="font-size:11px;">Content</label>'
-            .       '<input type="text" name="content" value="' . $this->h($rec['content'] ?? '') . '" class="form-control input-sm" required></div>'
-            .   '<div><label style="font-size:11px;">TTL</label>'
-            .       '<input type="number" name="ttl" value="' . $this->h($rec['ttl'] ?? 3600) . '" min="60" class="form-control input-sm"></div>'
-            .   '<div><label style="font-size:11px;">Prio</label>'
-            .       '<input type="number" name="priority" value="' . $this->h($rec['priority'] ?? '') . '" class="form-control input-sm"></div>'
-            .   '<div style="display:flex;gap:4px;">'
-            .       '<button type="submit" class="btn btn-sm btn-success">Save</button>'
-            .       '<a href="' . $this->h($cancelUrl) . '" class="btn btn-sm btn-default">Cancel</a>'
-            .   '</div>'
-            . '</form>'
-            . '</div>';
-    }
-
-    // ── Account-linking safety (SEC-LINK-01 / SEC-SSO-01) ──────────────────────
-
-    /** Shown to the customer when PanelDNS refuses SSO; the reason goes to the log. */
-    private const SSO_REFUSED_CLIENT_MESSAGE =
-        'PanelDNS refused single sign-on for this account. Please contact support.';
+    // ── Passwords and refusals ────────────────────────────────────────────────
 
     /**
      * PASS-01 / PASS-02 / PASS-03: the password to create a sub-client with.
      *
-     * PanelDNS refuses a sub-client password shorter than 15 characters or longer than
-     * 72 bytes (422, PasswordPolicy), and HostBill's default generated service passwords
-     * are often shorter, so Create failed for them. A password PanelDNS
-     * would refuse is replaced with a random 32-character one; the second element says
-     * so, and the caller tells the admin. The client is not locked out: SSO (ssoLogin(),
-     * the client-area buttons, the welcome email) never needs the password.
+     * HostBill's generated service passwords are often shorter than PanelDNS accepts. A
+     * password PanelDNS would refuse is replaced with a random one; the second element says
+     * so, and staff are told. The customer is not locked out: signing in from the client area
+     * and Forgot password never need it.
      *
      * @return array{0: string, 1: bool} [password, generated]
      */
@@ -2318,7 +2681,6 @@ class paneldns extends HostingModule
             && strlen($servicePassword) <= self::PASSWORD_MAX_BYTES) {
             return [$servicePassword, false];
         }
-
         // An empty service password is the old "generate one" case: nothing to tell.
         return [self::randomPassword(), $servicePassword !== ''];
     }
@@ -2329,548 +2691,393 @@ class paneldns extends HostingModule
         return bin2hex(random_bytes(16));
     }
 
-    /**
-     * PASS-03: true when PanelDNS refused a create because of the password and nothing
-     * else. With any other field in the errors a new password would not help.
-     */
+    /** PASS-03: PanelDNS refused a create because of the password and nothing else. */
     private static function isPasswordRefusal(array $resp): bool
     {
         $errors = $resp['errors'] ?? null;
-
-        return (int) ($resp['status'] ?? 0) === 422
-            && is_array($errors)
-            && array_keys($errors) === ['password'];
+        return (int) ($resp['status'] ?? 0) === 422 && is_array($errors) && array_keys($errors) === ['password'];
     }
 
     /**
-     * SEC-LINK-01: true when PanelDNS refused a create because the email already
-     * belongs to an existing account:
-     *   - 409 reason=owner_email_exists / user_email_exists (Platform API, PanelDNS 3.104.1+)
-     *   - 422 with an "already taken" error on the email field (Reseller API: a
-     *     sub-client email is unique within the reseller's org)
-     * A 422 for a malformed email is NOT a conflict and is reported as a plain failure.
+     * SEC-LINK-01: PanelDNS refused a create because the email already belongs to an account:
+     * 409 with reason owner_email_exists / user_email_exists, or 422 with an "already taken"
+     * error on `email`. A malformed email is not a conflict.
      */
     private static function isEmailConflict(array $resp): bool
     {
         $status = (int) ($resp['status'] ?? 0);
-        $reason = (string) ($resp['reason'] ?? '');
-
-        if ($status === 409 && in_array($reason, ['owner_email_exists', 'user_email_exists'], true)) {
+        if ($status === 409 && in_array($resp['reason'] ?? '', ['owner_email_exists', 'user_email_exists'], true)) {
             return true;
         }
-
-        if ($status === 422) {
-            $emailErrors = $resp['errors']['email'] ?? null;
-            foreach (is_array($emailErrors) ? $emailErrors : [] as $msg) {
-                if (preg_match('/\b(taken|exists|already)\b/i', (string) $msg)) {
-                    return true;
-                }
+        $errors = $status === 422 ? ($resp['errors']['email'] ?? null) : null;
+        foreach (is_array($errors) ? $errors : [] as $message) {
+            if (preg_match('/\b(taken|exists|already)\b/i', (string) $message)) {
+                return true;
             }
         }
-
         return false;
     }
 
-    /**
-     * SEC-LINK-01: admin-facing explanation of an email conflict on create.
-     * The email is client-entered, so it is escaped before it reaches the admin UI.
-     */
+    /** SEC-LINK-01: for staff. The email is typed by the customer, so it is escaped. */
     private static function emailConflictMessage(string $email): string
     {
         $shown = $email !== '' ? htmlspecialchars($email, ENT_QUOTES, 'UTF-8') : 'this email address';
-        return "PanelDNS: a PanelDNS account already uses {$shown}. For security, the module will not attach "
-            . 'an existing PanelDNS account to this service automatically. Use a different client email, or '
-            . 'link the service manually: confirm the customer owns that account, then enter its ID in the '
-            . "service's PanelDNS Sub-client ID field.";
+        return "PanelDNS: a PanelDNS account already uses {$shown}. For security, the module never links an existing "
+            . 'account to a service by itself. Use a different client email, or link it by hand: make sure the customer '
+            . "owns that account, then enter its ID in the service's PanelDNS Sub-client ID field.";
     }
 
-    /**
-     * SEC-SSO-01: true when PanelDNS (3.104.1+) refused to mint SSO because the
-     * resolved user is a platform super-admin.
-     */
+    /** SEC-SSO-01: PanelDNS never signs in a platform administrator. */
     private static function isSsoRefusedPlatformAdmin(array $resp): bool
     {
-        return (int) ($resp['status'] ?? 0) === 403
-            && ($resp['reason'] ?? null) === 'sso_refused_platform_admin';
+        return (int) ($resp['status'] ?? 0) === 403 && ($resp['reason'] ?? null) === 'sso_refused_platform_admin';
     }
 
-    // ── Core helpers ──────────────────────────────────────────────────────────
+    // ── Settings, fields and limits ───────────────────────────────────────────
+
+    private static function optionValue(array $options, string $key): string
+    {
+        $option = $options[$key] ?? '';
+        $value  = is_array($option) ? ($option['value'] ?? '') : $option;
+        return is_scalar($value) ? trim((string) $value) : '';
+    }
+
+    private function option(string $key): string
+    {
+        return self::optionValue($this->options, $key);
+    }
+
+    private function optionOn(string $key): bool
+    {
+        return in_array(strtolower($this->option($key)), ['1', 'on', 'yes', 'true'], true);
+    }
+
+    private function detail(string $key): string
+    {
+        return self::optionValue($this->details, $key);
+    }
+
+    private function setDetail(string $key, string $value): void
+    {
+        $this->details[$key]['value'] = $value;
+    }
 
     /**
-     * Return the stored PanelDNS Sub-client ID for this service, or 0 if not set.
+     * The service's PanelDNS Sub-client ID, or 0.
      *
-     * SEC-LINK-01: this ID is the ONLY thing that ties a service to a PanelDNS
-     * account. It is written by Create()/Bulk Sync from the ID PanelDNS returned
-     * for a sub-client they just created, or typed in by an admin. Never derive it
-     * from an email or any other client-entered field.
+     * SEC-LINK-01: this ID is the ONLY thing that ties a service to a PanelDNS account. It is
+     * written by Create() from the ID PanelDNS returned, or typed in by staff. Never derive
+     * it from an email or any other customer-entered value.
      */
     private function subClientId(): int
     {
-        $v = $this->details['option1']['value'] ?? '';
-        return is_numeric($v) ? (int) $v : 0;
+        $value = $this->detail(self::FIELD_SUB_CLIENT);
+        return preg_match('/^[1-9]\d{0,17}$/D', $value) === 1 ? (int) $value : 0;
     }
 
-    /**
-     * Return the HostBill service ID (used as CSRF session key discriminator).
-     */
     private function serviceId(): int
     {
         return (int) ($this->account_details['id'] ?? 0);
     }
 
-    /**
-     * CFG-01: resolve the effective zone limit for this service.
-     *
-     * Per-account details.option3 (Zone Limit Override) takes precedence over the
-     * product-level options.option1 (Zone Limit). A value of 0 in either field means
-     * "use the other level's value" — if both are 0 the sub-client inherits the
-     * reseller org's plan limit (PanelDNS enforces this server-side).
-     *
-     * Mirrors the $params['configoptions']['Zone Limit'] check in the WHMCS module's
-     * createAccount() and changePackage().
-     */
-    private function resolveZoneLimit(): int
+    /** The service's client; 0 when HostBill gave none, or two different ones. */
+    private function clientId(): int
     {
-        $override = (int) ($this->details['option3']['value'] ?? 0);
-        if ($override > 0) return $override;
-        return (int) ($this->options['option1']['value'] ?? 5);
+        $ids = array_unique(array_filter([
+            (int) ($this->account_details['client_id'] ?? 0),
+            (int) ($this->client_data['id'] ?? 0),
+        ]));
+        return count($ids) === 1 ? (int) reset($ids) : 0;
+    }
+
+    /** The domain on the service: typed by the customer in the order. */
+    private function serviceDomain(): string
+    {
+        $domain = $this->account_details['domain'] ?? '';
+        return is_string($domain) && trim($domain) !== '' ? trim($domain) : $this->detail('option3');
+    }
+
+    /** @return array{zone_limit:int, max_records:int} */
+    private function limits(): array
+    {
+        $fields = [];
+        foreach (array_keys($this->details) as $key) {
+            $fields[$key] = $this->detail((string) $key);
+        }
+        return self::limitsFrom($this->options, $fields, $this->account_config ?? null);
     }
 
     /**
-     * CFG-01: resolve the effective max-records-per-zone for this service.
+     * CFG-01 / ORDER-OPTIONS-01: a service's limits (0 = no own limit). The staff's override
+     * on the service wins, then what the customer ordered, then the product.
      *
-     * Per-account details.option4 (Max Records Per Zone Override) takes precedence
-     * over the product-level options.option2 (Max Records Per Zone).
-     *
-     * Mirrors $params['configoptions']['Max Records Per Zone'] in the WHMCS module.
+     * @return array{zone_limit:int, max_records:int}
      */
-    private function resolveMaxRecords(): int
+    private static function limitsFrom(array $options, array $fields, $config): array
     {
-        $override = (int) ($this->details['option4']['value'] ?? 0);
-        if ($override > 0) return $override;
-        return (int) ($this->options['option2']['value'] ?? 100);
+        $limit = static function (string $override, string $ordered, string $product, int $default, int $max) use ($options, $fields, $config): int {
+            $staff = trim((string) ($fields[$override] ?? ''));
+            if (ctype_digit($staff) && (int) $staff > 0) {
+                return min((int) $staff, $max);
+            }
+            $value = self::optionValue($options, $product);
+            return min(self::orderedLimit($config, $ordered, ctype_digit($value) ? (int) $value : $default), $max);
+        };
+        return [
+            'zone_limit'  => $limit(self::FIELD_ZONE_LIMIT, 'paneldns_zones', 'option1', 5, self::ZONES_MAX),
+            'max_records' => $limit(self::FIELD_MAX_RECORDS, 'paneldns_records', 'option2', 100, self::RECORDS_MAX),
+        ];
     }
 
     /**
-     * Resolve the nameserver list for this product/service.
-     * Prefers per-product NS overrides (option4-7); falls back to the org's
-     * nameservers from /api/v1/org/nameservers: `effective` (NS-EFFECTIVE-01,
-     * PanelDNS 3.152.0+), else `nameservers` on an older server. Mirrors
-     * PanelDnsResellerService::resolveNameservers() in the WHMCS module.
+     * ORDER-OPTIONS-01 (2.6.0): a limit the customer chose in the order form, from the form
+     * field with this variable name
+     * (https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/377651504/Forms).
      *
-     * @return string[]
+     * Only a dropdown or radio field counts, because its values are the reseller's own; a
+     * field a customer can type in never does. A whole number above 0 is the limit, and
+     * exactly "unlimited" removes it. Anything else uses the product's limit.
+     *
+     * NOT CONFIRMED: the shape of $this->account_config and that `value` holds the option's
+     * value. If it differs, the product's limit applies.
+     *
+     * @internal public for unit testing.
      */
+    public static function orderedLimit($config, string $variable, int $product): int
+    {
+        $entry = is_array($config) ? ($config[$variable] ?? null) : null;
+        if (is_array($entry) && array_is_list($entry) && count($entry) === 1) {
+            $entry = $entry[0];
+        }
+        if (!is_array($entry) || !in_array($entry['type'] ?? null, ['select', 'radio'], true) || !is_scalar($entry['value'] ?? null)) {
+            return $product;
+        }
+        $value = strtolower(trim((string) $entry['value']));
+        if ($value === 'unlimited') {
+            return 0;
+        }
+        return preg_match('/^\d{1,9}$/D', $value) === 1 && (int) $value > 0 ? (int) $value : $product;
+    }
+
+    // ── Reading from PanelDNS ─────────────────────────────────────────────────
+
+    /** The product's own nameservers, else the PanelDNS account's. @return string[] */
     private function resolveNameservers(): array
     {
-        $overrides = $this->productNameserverOverrides();
-        return !empty($overrides) ? $overrides : $this->orgNameservers();
+        $own = $this->productNameservers();
+        return $own !== [] ? $own : $this->orgNameservers();
     }
 
-    /** The product's NS overrides (option4-7), blanks dropped. @return string[] */
-    private function productNameserverOverrides(): array
+    /** @return string[] */
+    private function productNameservers(): array
     {
-        return array_values(array_filter([
-            trim((string) ($this->options['option4']['value'] ?? '')),
-            trim((string) ($this->options['option5']['value'] ?? '')),
-            trim((string) ($this->options['option6']['value'] ?? '')),
-            trim((string) ($this->options['option7']['value'] ?? '')),
-        ], fn ($v) => $v !== ''));
+        return PanelDnsApiHb::nameList(array_map(fn (string $key): string => $this->option($key), ['option4', 'option5', 'option6', 'option7']));
     }
 
-    /** GET /api/v1/org/nameservers, reduced to the list to show. @return string[] */
+    /** @return string[] */
     private function orgNameservers(): array
     {
-        if (!$this->api) return [];
-        // NS-EFFECTIVE-01: `nameservers` is the configured white-label set, verified or
-        // not; `effective` is what the org's new zones get.
-        $ns = $this->api->nameservers();
+        $ns = $this->api ? $this->api->nameservers() : ['ok' => false];
         return $ns['ok'] ? PanelDnsApiHb::nameserversFrom($ns['data']) : [];
     }
 
     /**
-     * CACHE-01: fetch sub-client summary, returning the cached result if younger
-     * than 60 seconds. Falls through to a live call on miss.
-     * resyncStatus() bypasses this and always calls the API directly.
-     *
-     * CACHE-KEY-01 (v2.5.2): keyed by server + sub-client. Sub-client ids repeat across
-     * PanelDNS servers (and orgs), and the cache is static, so a key of the id alone
-     * handed one server's summary to a service on another within the same PHP process.
+     * CACHE-01: the account's summary, at most 60 seconds old. CACHE-KEY-01: keyed by server
+     * and account, because account IDs repeat across PanelDNS servers.
      */
     private function cachedSubClientSummary(int $id): array
     {
-        $now = time();
         $key = $this->api->identityHash() . ':' . $id;
-        if (
-            isset(self::$summaryCache[$key])
-            && ($now - self::$summaryCache[$key]['ts']) < 60
-        ) {
+        if (isset(self::$summaryCache[$key]) && time() - self::$summaryCache[$key]['ts'] < 60) {
             return self::$summaryCache[$key]['resp'];
         }
         $resp = $this->api->subClientSummary($id);
         if ($resp['ok']) {
-            self::$summaryCache[$key] = ['ts' => $now, 'resp' => $resp];
+            self::$summaryCache[$key] = ['ts' => time(), 'resp' => $resp];
         }
         return $resp;
     }
 
-    /**
-     * CACHE-02: nameservers with a 5-minute in-process cache.
-     *
-     * CACHE-KEY-01 (v2.5.2): only the org's list (GET /org/nameservers) is cached, by the
-     * server's identityHash(). The product's NS overrides (option4-7) are read fresh and
-     * win. Up to 2.5.1 the whole resolved list, overrides included, was cached by server
-     * alone, so two products on one server with different overrides showed whichever
-     * rendered first.
-     *
-     * @return string[]
-     */
+    /** CACHE-02: as resolveNameservers(), the account's list at most 5 minutes old. @return string[] */
     private function cachedNameservers(): array
     {
-        $overrides = $this->productNameserverOverrides();
-        if (!empty($overrides)) return $overrides;
-
-        if (!$this->api) return [];
-        $key = $this->api->identityHash();
-        $now = time();
-        if (isset(self::$nsCache[$key]) && ($now - self::$nsCache[$key]['ts']) < 300) {
-            return self::$nsCache[$key]['ns'];
+        $own = $this->productNameservers();
+        if ($own !== []) {
+            return $own;
         }
-        $ns = $this->orgNameservers();
-        self::$nsCache[$key] = ['ts' => $now, 'ns' => $ns];
-        return $ns;
+        $key = $this->api->identityHash();
+        if (!isset(self::$nsCache[$key]) || time() - self::$nsCache[$key]['ts'] >= 300) {
+            self::$nsCache[$key] = ['ts' => time(), 'ns' => $this->orgNameservers()];
+        }
+        return self::$nsCache[$key]['ns'];
     }
 
-    /**
-     * Verify a zone belongs to the current sub-client before any mutation.
-     * SEC-OWN: never trust a zone ID submitted by the client alone.
-     */
+    /** SEC-OWN: a domain, only when it belongs to this service's own account. */
     private function fetchOwnZone(int $zoneId): ?array
     {
-        if ($zoneId <= 0) return null;
+        $account = $this->subClientId();
+        if ($zoneId <= 0 || $account <= 0) {
+            return null;
+        }
         $resp = $this->api->get("/api/v1/zones/{$zoneId}");
-        if (!$resp['ok']) return null;
-        $z = $resp['data'] ?? null;
-        if (!$z) return null;
-        if ((int) ($z['sub_client_id'] ?? 0) !== $this->subClientId()) return null;
-        return $z;
+        $zone = $resp['ok'] && is_array($resp['data']) ? $resp['data'] : [];
+        return (int) ($zone['id'] ?? 0) === $zoneId && (int) ($zone['sub_client_id'] ?? 0) === $account ? $zone : null;
     }
 
-    /**
-     * DNSSEC-01: fetch current DNSSEC state for a zone.
-     * Returns null if zone has no provider or provider doesn't support DNSSEC.
-     *
-     * @return array{enabled: bool, algorithm: string|null, ds_records: string[]}|null
-     */
-    private function fetchDnssecStatus(int $zoneId): ?array
+    // ── Session: rate limit, form token, messages ─────────────────────────────
+
+    /** A value kept for this service in the customer's session. */
+    private function &session(string $name): mixed
     {
-        $resp = $this->api->get("/api/v1/zones/{$zoneId}/dnssec");
-        if (!$resp['ok']) return null;
-        $d = $resp['data'] ?? null;
-        if (!is_array($d)) return null;
-        return [
-            'enabled'    => (bool) ($d['enabled'] ?? false),
-            'algorithm'  => isset($d['algorithm']) && $d['algorithm'] !== '' ? (string) $d['algorithm'] : null,
-            'ds_records' => is_array($d['ds_records']) ? array_values($d['ds_records']) : [],
-        ];
-    }
-
-    /**
-     * Validate and extract a DNS record payload from $_POST.
-     * SEC-M02: allowlists record type; validates name/content length and chars.
-     *
-     * @throws \InvalidArgumentException on invalid input.
-     */
-    private function recordPayloadFromPost(): array
-    {
-        static $allowed = [
-            'A', 'AAAA', 'CNAME', 'MX', 'TXT', 'NS', 'SRV', 'CAA',
-            'PTR', 'TLSA', 'SSHFP', 'HTTPS', 'NAPTR',
-        ];
-
-        $type = strtoupper(trim((string) ($_POST['type'] ?? 'A')));
-        if (!in_array($type, $allowed, true)) {
-            throw new \InvalidArgumentException('Invalid record type: ' . htmlspecialchars($type, ENT_QUOTES, 'UTF-8'));
+        if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+            session_start();
         }
-
-        $name    = trim((string) ($_POST['name']    ?? '@'));
-        $content = trim((string) ($_POST['content'] ?? ''));
-
-        // FIX-M3/M4: validate name and content lengths; reject control characters.
-        if (strlen($name) > 253 || preg_match('/[\x00-\x1F\x7F]/', $name)) {
-            throw new \InvalidArgumentException('Record name is invalid or too long.');
-        }
-        if (strlen($content) > 4096 || preg_match('/[\x00\r\n]/', $content)) {
-            throw new \InvalidArgumentException('Record content is invalid or too long.');
-        }
-
-        return array_filter([
-            'name'     => $name,
-            'type'     => $type,
-            'content'  => $content,
-            // FIX-M4: enforce minimum TTL of 60 seconds server-side.
-            'ttl'      => max(60, (int) ($_POST['ttl'] ?? 3600)),
-            'priority' => isset($_POST['priority']) && $_POST['priority'] !== ''
-                ? (int) $_POST['priority']
-                : null,
-        ], fn ($v) => $v !== null);
-    }
-
-    /**
-     * Build a URL for a given page, preserving current query-string params
-     * (minus the existing pdns= param) and appending the new page.
-     */
-    private function pageUrl(string $page = ''): string
-    {
-        $base = strtok((string) ($_SERVER['REQUEST_URI'] ?? '/'), '?');
-        $qs   = [];
-        parse_str((string) ($_SERVER['QUERY_STRING'] ?? ''), $qs);
-        unset($qs['pdns'], $qs['edit']);
-        if ($page !== '') {
-            $qs['pdns'] = $page;
-        }
-        return $base . ($qs ? '?' . http_build_query($qs) : '');
-    }
-
-    // ── Rate limiting ─────────────────────────────────────────────────────────
-
-    /**
-     * RATE-01: sliding-window rate limit, 60 requests per minute per service.
-     *
-     * Uses session counters since \WHMCS\Cache\Store is not available in HostBill.
-     * The window resets when more than 60 seconds have elapsed since the first hit.
-     * Mirrors FIX-M6 (EmbeddedDnsManager::handle()) in the WHMCS reseller module.
-     *
-     * NOTE: session-based counters are per-PHP-process, not shared across workers.
-     * For a shared-cache backend, replace with a HostBill cache API call when one
-     * becomes available.
-     */
-    private function rateLimitExceeded(): bool
-    {
-        if (session_status() === PHP_SESSION_NONE) { session_start(); }
-        $hitKey = 'paneldns_rl_' . $this->serviceId();
-        $tsKey  = 'paneldns_rl_ts_' . $this->serviceId();
-        $now    = time();
-
-        // Reset the window if more than 60 seconds have passed.
-        if (empty($_SESSION[$tsKey]) || ($now - (int) $_SESSION[$tsKey]) >= 60) {
-            $_SESSION[$tsKey] = $now;
-            $_SESSION[$hitKey] = 1;
-            return false;
-        }
-
-        $hits = (int) ($_SESSION[$hitKey] ?? 0) + 1;
-        $_SESSION[$hitKey] = $hits;
-        return $hits > 60;
-    }
-
-    // ── CSRF ─────────────────────────────────────────────────────────────────
-
-    /**
-     * Generate a per-session CSRF token tied to the customer's session and the
-     * specific service ID. Bound to service so a token from one product can't be
-     * used to mutate another's DNS.
-     */
-    private function csrfToken(): string
-    {
-        if (session_status() === PHP_SESSION_NONE) { session_start(); }
-        $key = 'paneldns_csrf_' . $this->serviceId();
-        if (empty($_SESSION[$key])) {
-            $_SESSION[$key] = bin2hex(random_bytes(24));
-        }
+        $key = 'paneldns_' . $name . '_' . $this->serviceId();
+        $_SESSION[$key] ??= null;
         return $_SESSION[$key];
     }
 
-    /**
-     * FIX-M5: rotate the CSRF token after each successful mutation to prevent
-     * replay attacks. The new token is stored in session for the next render.
-     */
+    /** RATE-01: more than 60 requests in a minute, per service and session. */
+    private function rateLimitExceeded(): bool
+    {
+        $window = &$this->session('rate');
+        if (!is_array($window) || time() - (int) ($window['since'] ?? 0) >= 60) {
+            $window = ['since' => time(), 'hits' => 0];
+        }
+        return ++$window['hits'] > 60;
+    }
+
+    /** The form token: bound to the session and the service. */
+    private function csrfToken(): string
+    {
+        $token = &$this->session('csrf');
+        if (!is_string($token) || $token === '') {
+            $token = bin2hex(random_bytes(24));
+        }
+        return $token;
+    }
+
+    /** FIX-M5: a new token after each accepted change. */
     private function rotateCsrf(): void
     {
-        if (session_status() === PHP_SESSION_NONE) { session_start(); }
-        $_SESSION['paneldns_csrf_' . $this->serviceId()] = bin2hex(random_bytes(24));
+        $token = &$this->session('csrf');
+        $token = bin2hex(random_bytes(24));
     }
 
-    private function requireCsrf(): void
+    private function csrfValid(): bool
     {
-        if (session_status() === PHP_SESSION_NONE) { session_start(); }
-        $expected = $_SESSION['paneldns_csrf_' . $this->serviceId()] ?? '';
-        $supplied = (string) ($_POST['csrf'] ?? '');
-        if ($expected === '' || !hash_equals($expected, $supplied)) {
-            http_response_code(403);
-            die('CSRF token mismatch. Please return to the previous page and try again.');
-        }
+        $expected = $this->session('csrf');
+        return is_string($expected) && $expected !== '' && hash_equals($expected, $this->input($this->post, 'csrf'));
     }
 
-    // ── Flash messages ────────────────────────────────────────────────────────
-
-    private function flash(string $type, string $msg): void
+    /** FLASH-KEY-01 (2.6.0): one message per service, so it cannot show on another one. */
+    private function flash(string $kind, string $message): void
     {
-        if (session_status() === PHP_SESSION_NONE) { session_start(); }
-        // FIX-M1: cap flash message length — prevents excessively long API errors
-        // from leaking to the client area.
-        $_SESSION['paneldns_flash'] = ['type' => $type, 'msg' => substr((string) $msg, 0, 512)];
-    }
-
-    private function popFlash(): ?array
-    {
-        if (session_status() === PHP_SESSION_NONE) { session_start(); }
-        $f = $_SESSION['paneldns_flash'] ?? null;
-        unset($_SESSION['paneldns_flash']);
-        return $f;
+        $flash = &$this->session('flash');
+        $flash = ['kind' => $kind, 'text' => mb_substr($message, 0, 512, 'UTF-8')];
     }
 
     private function flashHtml(): string
     {
-        $f = $this->popFlash();
-        if (!$f) return '';
-        $cls = ['success' => 'alert-success', 'warning' => 'alert-warning'][$f['type'] ?? ''] ?? 'alert-danger';
-        return '<div class="alert ' . $cls . '" style="margin-bottom:12px;">'
-            . $this->h((string) ($f['msg'] ?? ''))
-            . '</div>';
+        $flash = &$this->session('flash');
+        $shown = is_array($flash) ? $flash : null;
+        $flash = null;
+        return $shown === null ? '' : $this->notice(
+            ['success' => 'success', 'warning' => 'warning'][$shown['kind'] ?? ''] ?? 'danger',
+            (string) ($shown['text'] ?? '')
+        );
     }
 
-    /**
-     * ERR-LEAK-01: what a client sees when PanelDNS, or the DNS server behind it, failed
-     * (no answer, or HTTP 5xx). The detail goes to the error log. Same text as
-     * paneldns-reseller-whmcs's EmbeddedDnsManager::MSG_SERVER_ERROR.
-     */
-    const MSG_SERVER_ERROR = 'The DNS server could not complete this request. Please try again later.';
-
-    /** FIX-M17: cap API error strings before use in flash messages. */
-    private function apiError(array $resp, string $fallback = 'Unknown error.'): string
+    /** The current page's address with another `pdns` page, keeping HostBill's own parameters. */
+    private function pageUrl(string $page = '', array $more = []): string
     {
-        return self::clientError($resp, $fallback, 'service#' . $this->serviceId());
-    }
-
-    /**
-     * ERR-LEAK-01 (v2.5.2, as paneldns-reseller-whmcs 1.9.6): the text a CLIENT may see for
-     * a failed PanelDNS call.
-     *
-     * No answer (status 0: a cURL error naming the host, or the SSRF guard) or HTTP 5xx:
-     * MSG_SERVER_ERROR, with the detail written to the error log. PanelDNS passes
-     * DNS-provider exception text through on those (zone export and import answer 502 with
-     * the provider's message), which can name internal hosts, paths and provider
-     * responses; up to 2.5.1 it reached the client verbatim. A 4xx (validation, quota, a
-     * rate limit, not found) is PanelDNS's own wording and is shown, capped at 256.
-     *
-     * @internal public for the stub test.
-     */
-    public static function clientError(array $resp, string $fallback, string $context = 'client'): string
-    {
-        $status = (int) ($resp['status'] ?? 0);
-        $detail = (string) ($resp['error'] ?? '');
-        if ($status === 0 || $status >= 500) {
-            error_log('[paneldns-hostbill] client-area PanelDNS error (' . $context . ', HTTP ' . $status . '): '
-                . substr($detail, 0, 1000));
-            return self::MSG_SERVER_ERROR;
+        $parts = explode('?', $this->uri, 2);
+        $query = [];
+        parse_str(explode('#', $parts[1] ?? '', 2)[0], $query);
+        unset($query['pdns'], $query['edit'], $query['zone']);
+        if ($page !== '') {
+            $query['pdns'] = $page;
         }
-        return substr($detail !== '' ? $detail : $fallback, 0, 256);
+        // One slash at the start, so the address can never point to another site.
+        return '/' . ltrim($parts[0], '/\\') . (($query += $more) !== [] ? '?' . http_build_query($query) : '');
     }
 
     // ── Welcome email ─────────────────────────────────────────────────────────
 
+    /** WELCOME-01: | starts a new line; see welcomeEmail() for the words in braces. */
+    const WELCOME_SUBJECT = 'Your {service} is ready';
+    const WELCOME_TEXT = "Hello {firstname},\n\nYour {service} is ready.\n\nTo manage your DNS, sign in to our client area and open this service.\n\n"
+        . "Point your domains to these nameservers:\n{nameservers}\n\nThank you.";
+
     /**
-     * Mint a one-time SSO login URL and send the welcome email via HostBill's
-     * built-in mail system (or PHP mail() as a fallback). Best-effort — failures
-     * are non-fatal and do not block provisioning.
+     * WELCOME-01 (2.6.0): subject and text, from the product or the standard ones. There is no
+     * sign-in link in it: such a link works for 60 seconds only.
      *
-     * Matches PanelDnsResellerService::sendWelcomeEmail() in the WHMCS module
-     * using the same context fields (portal_url, org_slug, nameservers, soa_email).
+     * Usable in both: {firstname}, {lastname}, {service}, {nameservers}, {soa_email}.
      *
-     * WELCOME-NOLINK-01 (v2.5.2): when the SSO link cannot be minted, the email is still
-     * sent, without the link: it gives the portal URL and says to sign in from the client
-     * area or use Forgot password, and the SSO failure goes to the error log. Up to 2.5.1
-     * a failed mint (a PanelDNS hiccup, a sub-client not yet active) meant no welcome email
-     * at all, silently, and the customer was never told their nameservers.
-     *
-     * @param array|null $sso an sso-token response the caller already minted (resendWelcome),
-     *                        or null to mint one here
-     * @return bool true when the email carries a login link
+     * @return array{subject:string, text:string}
      */
-    private function sendWelcomeEmail(int $subClientId, ?array $sso = null): bool
+    public function welcomeEmail(): array
     {
-        $sso ??= $this->api->mintSubClientSsoToken($subClientId);
-
-        // SEC: validate returned URL scheme — prevents javascript:/data: injection.
-        $loginUrl = (string) ($sso['data']['login_url'] ?? '');
-        if (!($sso['ok'] ?? false) || !str_starts_with($loginUrl, 'https://')) {
-            $loginUrl = '';
-            $why = self::isSsoRefusedPlatformAdmin($sso)
-                ? 'PanelDNS will not issue SSO for a platform administrator (sso_refused_platform_admin)'
-                : 'HTTP ' . (int) ($sso['status'] ?? 0) . ': '
-                    . substr((string) ($sso['error'] ?? 'no https login_url in the reply'), 0, 200);
-            error_log('[paneldns-hostbill] welcome email for sub-client #' . $subClientId
-                . ' sent without a login link: the SSO link could not be minted (' . $why . ').');
+        $line   = static fn ($value): string => trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', is_scalar($value) ? (string) $value : ''));
+        $values = [
+            '{firstname}'   => $line($this->client_data['firstname'] ?? ''),
+            '{lastname}'    => $line($this->client_data['lastname'] ?? ''),
+            '{service}'     => $line($this->serviceName()),
+            '{nameservers}' => implode("\n", $this->resolveNameservers()),
+            '{soa_email}'   => $line($this->option('option8')),
+        ];
+        $custom = static fn (string $text): string => html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $subject = $this->option('option16') !== '' ? $custom($this->option('option16')) : self::WELCOME_SUBJECT;
+        $text    = $this->option('option17') !== '' ? str_replace('|', "\n", $custom($this->option('option17'))) : self::WELCOME_TEXT;
+        if ($values['{nameservers}'] === '') {
+            $text = str_replace("Point your domains to these nameservers:\n{nameservers}\n\n", '', $text);
         }
+        return ['subject' => $line(strtr($subject, $values)), 'text' => str_replace('Hello ,', 'Hello,', strtr($text, $values))];
+    }
 
-        // Pull portal URL + org slug from /api/v1/summary.
-        $portalUrl = '';
-        $orgSlug   = '';
-        $sum       = $this->api->summary();
-        if ($sum['ok']) {
-            $portalUrl = (string) ($sum['data']['links']['portal'] ?? '');
-            $orgSlug   = (string) ($sum['data']['org']['slug']    ?? '');
+    /** Send the welcome email. Returns why not, or null when the mail server took it. */
+    private function sendWelcomeEmail(): ?string
+    {
+        $to = is_scalar($this->client_data['email'] ?? null) ? trim((string) $this->client_data['email']) : '';
+        if (filter_var($to, FILTER_VALIDATE_EMAIL) === false) {
+            return 'the client has no valid email address.';
         }
+        $mail = $this->welcomeEmail();
+        return $this->sendMail($to, $mail['subject'], $mail['text'])
+            ? null
+            : 'this server could not send it. Send the customer their nameservers yourself, or use a HostBill email template.';
+    }
 
-        // NS-01: prefer per-product NS overrides; fallback to org nameservers.
-        $ns       = $this->resolveNameservers();
-        $soaEmail = trim((string) ($this->options['option8']['value'] ?? ''));
-        $email    = $this->client_data['email'] ?? '';
-
-        $subject = 'Your PanelDNS DNS Hosting Account is Ready';
-        $signIn  = $loginUrl !== ''
-            ? "Log in now (link valid for 60 seconds):\n{$loginUrl}\n\n"
-            // WELCOME-NOLINK-01: no link could be minted; say how to get in instead.
-            : 'To sign in, use the PanelDNS button in your client area'
-                . ($portalUrl ? ', or open your portal URL below' : '')
-                . ". If you do not know your PanelDNS password, use Forgot password on the portal to set one.\n\n";
-        $body    = "Hello,\n\n"
-            . "Your PanelDNS DNS hosting account has been set up.\n\n"
-            . $signIn
-            . ($portalUrl ? "Portal URL:\n{$portalUrl}\n\n" : '')
-            . ($orgSlug   ? "Organisation slug: {$orgSlug}\n\n" : '')
-            . (!empty($ns) ? "Your nameservers:\n" . implode("\n", $ns) . "\n\n" : '')
-            . ($soaEmail   ? "SOA Contact Email:\n{$soaEmail}\n\n" : '')
-            . "To log in again later, use the PanelDNS button in your client area, or your portal URL "
-            . "directly (use Forgot password there if you have no PanelDNS password).\n\nThank you.";
-
-        if (class_exists('Emails')) {
-            // HostBill Emails component — preferred.
-            try {
-                $emails = new Emails();
-                $emails->send([
-                    'to'      => $email,
-                    'subject' => $subject,
-                    'body'    => nl2br(htmlspecialchars($body, ENT_QUOTES, 'UTF-8')),
-                ]);
-            } catch (\Throwable $e) {
-                // Non-fatal — provisioning succeeded even if the email failed.
-            }
-        } else {
-            // Last-resort fallback — plain PHP mail().
-            @mail($email, $subject, $body);
-        }
-
-        return $loginUrl !== '';
+    /**
+     * Send one plain-text email with PHP's mail(). True means the mail server accepted it.
+     *
+     * HostBill's public documentation shows no way for a module to send mail through HostBill.
+     * TO CONNECT: that way, so the email uses HostBill's sender, template and log.
+     */
+    protected function sendMail(string $to, string $subject, string $text): bool
+    {
+        return function_exists('mail') && @mail(
+            $to,
+            mb_encode_mimeheader($subject, 'UTF-8', 'B', "\r\n"),
+            str_replace("\n", "\r\n", str_replace("\r", '', $text)),
+            "MIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: 8bit"
+        );
     }
 
     // ── HTML helpers ──────────────────────────────────────────────────────────
 
-    /** Shorthand for htmlspecialchars with ENT_QUOTES + UTF-8. */
     private function h(mixed $v): string
     {
-        return htmlspecialchars((string) $v, ENT_QUOTES, 'UTF-8');
+        return htmlspecialchars(is_scalar($v) ? (string) $v : '', ENT_QUOTES, 'UTF-8');
     }
 
     /**
-     * JS-ESC-01 (v2.5.2): a value as a JavaScript string literal, quotes included.
+     * JS-ESC-01: a value as a JavaScript string literal, quotes included.
      *
-     * The JSON_HEX_* flags turn < > ' " & into \u escapes, so the literal can close neither
-     * a string, an attribute nor a <script>. Inside an HTML attribute, pass the result
-     * through h() as well: the browser decodes the attribute before JavaScript sees it.
-     * The zone-delete confirm used addslashes(h($name)): HTML escaping inside a JS string
-     * (the browser decodes &#039; back to a bare ' before the JS runs), safe only while the
-     * zone-name regex keeps quotes out of zone names.
+     * The JSON_HEX_* flags turn < > ' " & into \u escapes, so the literal can close neither a
+     * string, an attribute nor a <script>. Inside an HTML attribute, pass the result through
+     * h() as well: the browser decodes the attribute before JavaScript sees it.
      *
      * @internal public for the stub test.
      */
@@ -2879,26 +3086,5 @@ class paneldns extends HostingModule
         $json = json_encode($v, JSON_HEX_TAG | JSON_HEX_APOS | JSON_HEX_QUOT | JSON_HEX_AMP
             | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
         return $json === false ? '""' : $json;
-    }
-
-    // ── SSRF guard ────────────────────────────────────────────────────────────
-
-    /**
-     * Return true if the resolved hostname is a private or unresolvable IP.
-     * Used in connect() as a belt-and-braces SSRF pre-flight check.
-     */
-    private static function isPrivateOrUnresolvable(string $resolved, string $originalHost): bool
-    {
-        // gethostbyname() returns the original string unchanged when DNS lookup fails.
-        if ($resolved === $originalHost) {
-            if (!filter_var($resolved, FILTER_VALIDATE_IP)) {
-                return true; // not an IP and did not resolve
-            }
-        }
-        return filter_var(
-            $resolved,
-            FILTER_VALIDATE_IP,
-            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
-        ) === false;
     }
 }
