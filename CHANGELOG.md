@@ -1,5 +1,26 @@
 # Changelog
 
+## v2.5.3 — 2026-12-24
+
+### Fixed
+
+- **Create failed for a service password of 12 to 14 characters (PASS-03).** PanelDNS raised
+  its rule for new passwords to at least 15 characters and at most 72 bytes; the module still
+  let 12 to 255 characters through, and PanelDNS answered 422. The module now checks the
+  current rule and, as before, replaces a password that does not fit with a random one and
+  tells the admin.
+- **Create failed for a password found in a known data leak (PASS-03).** Only PanelDNS can
+  tell, so when it refuses the password and nothing else, Create sends the same request once
+  more with a random password and shows the same message.
+- **The User-Agent said 1.0.0 (UA-VERSION-01).** Every API call sent
+  `paneldns-hostbill/1.0.0`. It now sends the module version. The `paneldns-hostbill/` prefix
+  is unchanged.
+
+### Tests
+
+- New `php tests/module-test.php`: a standalone script (no HostBill, no Composer) for the
+  password rule, the single retry and the version strings. It is not part of the ZIP.
+
 ## v2.5.2 — 2026-11-30
 
 Smaller fixes found while fixing 2.5.1, each checked against the PanelDNS 3.153.0 Reseller

@@ -3,6 +3,8 @@
 /**
  * paneldns — HostBill server module for selling PanelDNS sub-client DNS hosting.
  *
+ * v2.5.3 — PASS-03: the current password rule (15 characters, 72 bytes, not in a known
+ *           leak); the User-Agent sends the module version (UA-VERSION-01).
  * v2.5.2 — generic client errors on 0/5xx (ERR-LEAK-01); JS-string delete confirm;
  *           exact ?name= auto-delete lookup; cache keys by server; first-page admin
  *           zone list; welcome email sent without the link when SSO fails; a refused
@@ -64,15 +66,22 @@ class paneldns extends HostingModule
     /** Displayed in HostBill admin when choosing a module. */
     protected $description = 'PanelDNS — Sub-client DNS Hosting (Reseller)';
 
-    /** Module version — bump in lockstep with the repo release tag. */
-    protected $version = '2.5.2';
+    /**
+     * Module version — bump in lockstep with the repo release tag and
+     * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
+     */
+    protected $version = '2.5.3';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
 
-    /** PASS-02: PanelDNS's sub-client password rule (SubClientController::store, min:12 max:255). */
-    const PASSWORD_MIN = 12;
-    const PASSWORD_MAX = 255;
+    /**
+     * PASS-03: PanelDNS's rule for new passwords (App\Support\PasswordPolicy): at least 15
+     * characters, at most 72 bytes of UTF-8. It also refuses a password found in a known data
+     * leak, which only PanelDNS can tell; see isPasswordRefusal().
+     */
+    const PASSWORD_MIN = 15;
+    const PASSWORD_MAX_BYTES = 72;
 
 
     /**
@@ -349,6 +358,16 @@ class paneldns extends HostingModule
         }
 
         $resp = $this->api->createSubClient($payload);
+
+        // PASS-03: PanelDNS can refuse a password that passes the length check (a known data
+        // leak, or a rule newer than this module). Nothing was created, so send the same
+        // request once more with a random password.
+        if (!$resp['ok'] && !$generated && self::isPasswordRefusal($resp)) {
+            $payload['password'] = self::randomPassword();
+            $generated           = true;
+            $resp                = $this->api->createSubClient($payload);
+        }
+
         if (!$resp['ok']) {
             // SEC-LINK-01: the email already belongs to a PanelDNS account. Stop and
             // tell the admin. Do not retry with an altered email, and do not look the
@@ -375,9 +394,9 @@ class paneldns extends HostingModule
         // password is one nobody knows. They get in by single sign-on (the client-area
         // buttons and the welcome email link) or Forgot password on the portal.
         if ($generated) {
-            $this->addInfo('PanelDNS: the service password is not between ' . self::PASSWORD_MIN . ' and '
-                . self::PASSWORD_MAX . ' characters, which PanelDNS requires, so the sub-client got a random '
-                . 'password instead. The password HostBill shows will not work on the PanelDNS portal; the '
+            $this->addInfo('PanelDNS: the service password does not meet PanelDNS\'s password rule (at least '
+                . self::PASSWORD_MIN . ' characters, at most ' . self::PASSWORD_MAX_BYTES . ' bytes, and not '
+                . 'found in a known data leak), so the sub-client got a random password instead. The password HostBill shows will not work on the PanelDNS portal; the '
                 . 'customer signs in from the client area (single sign-on) or uses Forgot password.');
         }
 
@@ -2281,19 +2300,11 @@ class paneldns extends HostingModule
         'PanelDNS refused single sign-on for this account. Please contact support.';
 
     /**
-     * SEC-LINK-01: true when PanelDNS refused a create because the email already
-     * belongs to an existing account:
-     *   - 409 reason=owner_email_exists / user_email_exists (Platform API, PanelDNS 3.104.1+)
-     *   - 422 with an "already taken" error on the email field (Reseller API: a
-     *     sub-client email is unique within the reseller's org)
-     * A 422 for a malformed email is NOT a conflict and is reported as a plain failure.
-     */
-    /**
-     * PASS-01 / PASS-02: the password to create a sub-client with.
+     * PASS-01 / PASS-02 / PASS-03: the password to create a sub-client with.
      *
-     * PanelDNS refuses a sub-client password shorter than 12 or longer than 255
-     * characters (422, SubClientController::store), and HostBill's default generated
-     * service passwords are often shorter, so Create failed for them. A password PanelDNS
+     * PanelDNS refuses a sub-client password shorter than 15 characters or longer than
+     * 72 bytes (422, PasswordPolicy), and HostBill's default generated service passwords
+     * are often shorter, so Create failed for them. A password PanelDNS
      * would refuse is replaced with a random 32-character one; the second element says
      * so, and the caller tells the admin. The client is not locked out: SSO (ssoLogin(),
      * the client-area buttons, the welcome email) never needs the password.
@@ -2303,15 +2314,42 @@ class paneldns extends HostingModule
     private static function subClientPassword(string $servicePassword): array
     {
         $servicePassword = trim($servicePassword);
-        $length          = mb_strlen($servicePassword, 'UTF-8');
-        if ($length >= self::PASSWORD_MIN && $length <= self::PASSWORD_MAX) {
+        if (mb_strlen($servicePassword, 'UTF-8') >= self::PASSWORD_MIN
+            && strlen($servicePassword) <= self::PASSWORD_MAX_BYTES) {
             return [$servicePassword, false];
         }
 
         // An empty service password is the old "generate one" case: nothing to tell.
-        return [bin2hex(random_bytes(16)), $servicePassword !== ''];
+        return [self::randomPassword(), $servicePassword !== ''];
     }
 
+    /** 32 hex characters: inside PanelDNS's length rule. */
+    private static function randomPassword(): string
+    {
+        return bin2hex(random_bytes(16));
+    }
+
+    /**
+     * PASS-03: true when PanelDNS refused a create because of the password and nothing
+     * else. With any other field in the errors a new password would not help.
+     */
+    private static function isPasswordRefusal(array $resp): bool
+    {
+        $errors = $resp['errors'] ?? null;
+
+        return (int) ($resp['status'] ?? 0) === 422
+            && is_array($errors)
+            && array_keys($errors) === ['password'];
+    }
+
+    /**
+     * SEC-LINK-01: true when PanelDNS refused a create because the email already
+     * belongs to an existing account:
+     *   - 409 reason=owner_email_exists / user_email_exists (Platform API, PanelDNS 3.104.1+)
+     *   - 422 with an "already taken" error on the email field (Reseller API: a
+     *     sub-client email is unique within the reseller's org)
+     * A 422 for a malformed email is NOT a conflict and is reported as a plain failure.
+     */
     private static function isEmailConflict(array $resp): bool
     {
         $status = (int) ($resp['status'] ?? 0);

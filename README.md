@@ -109,9 +109,9 @@ The PanelDNS Sub-client ID is stored in the **PanelDNS Sub-client ID** per-accou
 
 ### Sub-client password
 
-PanelDNS requires a sub-client password of 12 to 255 characters. Create sends the HostBill
-service password when it fits. When it does not (HostBill's generated passwords are often
-shorter), the sub-client gets a random 32-character password instead, and Create says so in
+PanelDNS requires a sub-client password of at least 15 characters and at most 72 bytes, and
+refuses one found in a known data leak. Create sends the HostBill service password when
+PanelDNS accepts it. When it does not (HostBill's generated passwords are often shorter), the sub-client gets a random 32-character password instead, and Create says so in
 an info message. The password HostBill shows then does not work on the PanelDNS portal: the
 customer signs in by single sign-on from the client area or the welcome email, or sets a
 password with **Forgot password** on the portal. Before v2.5.1 Create failed with a 422 for

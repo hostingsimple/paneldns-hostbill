@@ -17,14 +17,17 @@
  * the paneldns-whmcs monorepo) with all WHMCS-specific calls removed.
  */
 
-if (!defined('HOSTBILL_PANELDNS_API_VERSION')) {
-    define('HOSTBILL_PANELDNS_API_VERSION', '1.0.0');
-}
-
 class PanelDnsApiHb
 {
     const MODE_PLATFORM = 'platform';
     const MODE_RESELLER = 'reseller';
+
+    /**
+     * UA-VERSION-01 (v2.5.3): the module's release version, sent in the User-Agent. PanelDNS
+     * names the integration an org uses from the `paneldns-hostbill/` prefix. Up to 2.5.2 this
+     * was a separate constant that always said 1.0.0. Equal to the module class's $version.
+     */
+    const MODULE_VERSION = '2.5.3';
 
     /** @var string */ private $baseUrl;
     /** @var string */ private $apiKey;
@@ -183,13 +186,18 @@ class PanelDnsApiHb
 
     // ── Internals ─────────────────────────────────────────────────────────────
 
+    public static function userAgent(): string
+    {
+        return 'paneldns-hostbill/' . self::MODULE_VERSION;
+    }
+
     private function request(string $method, string $url, ?array $body = null): array
     {
         $ch = curl_init();
         $headers = [
             'Accept: application/json',
             'Authorization: Bearer ' . $this->apiKey,
-            'User-Agent: paneldns-hostbill/' . HOSTBILL_PANELDNS_API_VERSION,
+            'User-Agent: ' . self::userAgent(),
         ];
 
         $opts = [
