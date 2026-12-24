@@ -19,10 +19,6 @@
  * by a plain file-based cache.
  */
 
-if (!defined('HOSTBILL_PANELDNS_API_VERSION')) {
-    define('HOSTBILL_PANELDNS_API_VERSION', '1.0.0');
-}
-
 class PanelDnsLicenceCheckHb
 {
     const REQUIRED_MODULE_PLATFORM = 'whmcs-platform'; // same module slug as WHMCS
