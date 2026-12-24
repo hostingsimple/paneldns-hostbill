@@ -1,0 +1,57 @@
+name: CI
+
+# Runs for every pull request, and before every release (release.yml calls it).
+on:
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Tests (PHP ${{ matrix.php }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # HostBill needs PHP 8.1 or later:
+        # https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/53745197/System+requirements
+        php: ['8.1', '8.2', '8.3', '8.4', '8.5']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: curl, intl, json, mbstring, pdo_sqlite
+          coverage: none
+
+      - name: PHP syntax
+        run: git ls-files -z '*.php' | xargs -0 -n1 php -l
+
+      - name: Module tests
+        run: php tests/module-test.php
+
+  zip:
+    name: Release ZIP
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # v2.41.0
+        with:
+          php-version: '8.1'
+          extensions: curl, intl, json, mbstring, zip
+          coverage: none
+
+      - name: Build the ZIP as a release does, and check what is in it
+        run: php tests/zip-test.php
