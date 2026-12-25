@@ -81,7 +81,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * Module version — bump in lockstep with the repo release tag and
      * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
      */
-    protected $version = '2.9.0';
+    protected $version = '2.9.1';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
