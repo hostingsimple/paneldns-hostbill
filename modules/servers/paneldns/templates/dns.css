@@ -1,0 +1,278 @@
+/* The look of every DNS page. Scoped to .dnsm: nothing here can change the theme around it.
+   Colours: the button and link colours stay the theme's. dns.js reads the theme's main colour
+   and whether the page is dark; without it the neutral values below are used.
+   Sizes are em and px, never rem: Bootstrap 3 themes set the root size to 10px. */
+.dnsm {
+  --d-accent: #3b5bdb; --d-on: #fff; --d-focus: #1a66cc; --d-danger: #b3261e;
+  --d-tint: rgba(120, 130, 150, .10); --d-edge: rgba(120, 130, 150, .30);
+  --d-line: rgba(120, 130, 150, .28); --d-strong: rgba(110, 120, 140, .60); --d-fill: rgba(120, 130, 150, .08);
+  --d-field: #fff; --d-field-ink: #1f2430;
+  --ok-bg: #dff5e7; --ok: #0f5c34; --ok-dot: #1a9150; --warn-bg: #fdefcf; --warn: #704300; --warn-dot: #c77700;
+  --bad-bg: #fde4e1; --bad: #8f1a12; --bad-dot: #d13427; --info-bg: #e3edfd; --info: #1a458f; --mute-bg: #e9ebf0; --mute: #434a59; --mute-dot: #7d8697;
+  --name-bg: #ede6fd; --name: #54299c; --text-bg: #d9f3ef; --text: #0d554f;
+  text-align: left; line-height: 1.5; scroll-margin-top: 80px;
+}
+.dnsm[data-tone=dark] {
+  --d-focus: #8ab8ff; --d-danger: #ff9d94; --d-line: rgba(160, 172, 196, .26); --d-strong: rgba(170, 182, 206, .62); --d-fill: rgba(160, 172, 196, .09);
+  --d-field: rgba(255, 255, 255, .06); --d-field-ink: inherit;
+  --ok-bg: #143d29; --ok: #9be8bd; --ok-dot: #3fcb80; --warn-bg: #45330d; --warn: #ffd98a; --warn-dot: #f0ae35;
+  --bad-bg: #4d1d1a; --bad: #ffbdb6; --bad-dot: #ff7467; --info-bg: #1b3358; --info: #b5d1ff; --mute-bg: #353b47; --mute: #d0d6e2; --mute-dot: #97a1b5;
+  --name-bg: #37275c; --name: #d6c4ff; --text-bg: #123f3b; --text: #9be5dc;
+}
+@supports (color: color-mix(in srgb, red, blue)) {
+  .dnsm { --d-tint: color-mix(in srgb, var(--d-accent) 8%, transparent); --d-edge: color-mix(in srgb, var(--d-accent) 24%, transparent); }
+  .dnsm[data-tone=dark] { --d-tint: color-mix(in srgb, var(--d-accent) 18%, transparent); --d-edge: color-mix(in srgb, var(--d-accent) 45%, transparent); }
+}
+.dnsm *, .dnsm *::before, .dnsm *::after { box-sizing: border-box; }
+.dnsm h2, .dnsm h3, .dnsm h4 { margin: 0; padding: 0; border: 0; color: inherit; font-weight: 700; line-height: 1.25; letter-spacing: -.01em; overflow-wrap: anywhere; text-wrap: balance; }
+.dnsm h2 { font-size: 1.5em; } .dnsm h3 { font-size: 1.2em; } .dnsm h4 { font-size: 1.05em; }
+.dnsm p { margin: 0 0 12px; max-width: 70ch; }
+.dnsm form { margin: 0; }
+.dnsm [hidden] { display: none !important; }
+.dnsm-help, .dnsm .dnsm-help { font-size: .9em; opacity: .84; margin: 4px 0 0; }
+.dnsm-mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .94em; overflow-wrap: anywhere; }
+.dnsm-num { font-variant-numeric: tabular-nums; }
+
+/* Icons: drawn here, painted in the colour of the text beside them. */
+.dnsm-i { flex: none; display: inline-block; width: 18px; height: 18px; background: currentColor; -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; vertical-align: -.2em; }
+.dnsm-i-arrow { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 12h15M13 6l6 6-6 6'/%3E%3C/svg%3E"); }
+.dnsm-i-clock { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 12a8.5 8.5 0 1 0 2.6-6.1L4 8.5M4 4v4.5h4.5M12 7.5V12l3.2 2'/%3E%3C/svg%3E"); }
+.dnsm-i-cog { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h9M17 7h3M4 17h3M11 17h9'/%3E%3Ccircle cx='15' cy='7' r='2'/%3E%3Ccircle cx='9' cy='17' r='2'/%3E%3C/svg%3E"); }
+.dnsm-i-down { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4v11M7 10.5l5 5 5-5M4.5 20h15'/%3E%3C/svg%3E"); }
+.dnsm-i-edit { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 20l1-4.5 11-11 3.5 3.5-11 11z'/%3E%3Cpath d='M13.5 7l3.5 3.5'/%3E%3C/svg%3E"); }
+.dnsm-i-globe { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M3.5 9h17M3.5 15h17M12 3c-5 5-5 13 0 18M12 3c5 5 5 13 0 18'/%3E%3C/svg%3E"); }
+.dnsm-i-home { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 11.5 12 4l8 7.5M6 10v10h12V10'/%3E%3C/svg%3E"); }
+.dnsm-i-layers { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m12 4 9 4.5-9 4.5-9-4.5zM3.5 13l8.5 4.3L20.5 13M3.5 17l8.5 4.3L20.5 17'/%3E%3C/svg%3E"); }
+.dnsm-i-link { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 14.5 14.5 10M8 11l-2.5 2.5a3.9 3.9 0 0 0 5.5 5.5L13.5 16.5M16 13l2.5-2.5A3.9 3.9 0 0 0 13 5L10.5 7.5'/%3E%3C/svg%3E"); }
+.dnsm-i-list { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M9 6h11M9 12h11M9 18h11M4.5 6h.01M4.5 12h.01M4.5 18h.01'/%3E%3C/svg%3E"); }
+.dnsm-i-lock { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='5' y='10.5' width='14' height='10' rx='2.2'/%3E%3Cpath d='M8.2 10.5V7.3a3.8 3.8 0 0 1 7.6 0v3.2'/%3E%3C/svg%3E"); }
+.dnsm-i-mail { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='14' rx='2.5'/%3E%3Cpath d='m4 7.5 8 6 8-6'/%3E%3C/svg%3E"); }
+.dnsm-i-out { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 5H6.5A2.5 2.5 0 0 0 4 7.5v10A2.5 2.5 0 0 0 6.5 20h10a2.5 2.5 0 0 0 2.5-2.5V14M14 4h6v6M20 4l-9 9'/%3E%3C/svg%3E"); }
+.dnsm-i-plus { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 5v14M5 12h14'/%3E%3C/svg%3E"); }
+.dnsm-i-server { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='4' width='18' height='7' rx='2'/%3E%3Crect x='3' y='13' width='18' height='7' rx='2'/%3E%3Cpath d='M7 7.5h.01M7 16.5h.01M12 7.5h5M12 16.5h5'/%3E%3C/svg%3E"); }
+.dnsm-i-shield { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3 5 5.8V11c0 4.7 2.8 8 7 10 4.2-2 7-5.3 7-10V5.8z'/%3E%3Cpath d='m9 11.8 2.2 2.2 4-4.2'/%3E%3C/svg%3E"); }
+.dnsm-i-sync { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.5 10a8 8 0 0 1 14-3L20 8.5M20 4v4.5h-4.5M19.5 14a8 8 0 0 1-14 3L4 15.5M4 20v-4.5h4.5'/%3E%3C/svg%3E"); }
+.dnsm-i-trash { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h16M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5'/%3E%3C/svg%3E"); }
+.dnsm-i-turn { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m9 6 6 6-6 6'/%3E%3C/svg%3E"); }
+.dnsm-i-up { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 16V5M7 9.5l5-5 5 5M4.5 20h15'/%3E%3C/svg%3E"); }
+.dnsm .alert { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='M12 11v5M12 7.8h.01'/%3E%3C/svg%3E"); } .dnsm .alert-success { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='m8 12.3 2.8 2.7L16 9.5'/%3E%3C/svg%3E"); } .dnsm .alert-warning { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 4 2.8 19.5h18.4z'/%3E%3Cpath d='M12 10v4.2M12 17h.01'/%3E%3C/svg%3E"); } .dnsm .alert-danger { --i: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='12' cy='12' r='9'/%3E%3Cpath d='m9 9 6 6M15 9l-6 6'/%3E%3C/svg%3E"); }
+
+/* Where am I: service, domains, import. */
+.dnsm-nav { margin: 0 0 14px; }
+.dnsm-nav ul { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 4px; margin: 0 0 0 -10px; padding: 0; list-style: none; border: 0; }
+.dnsm-nav li { margin: 0; padding: 0; }
+.dnsm-nav a:not(.btn) { display: inline-flex; align-items: center; gap: 7px; min-height: 36px; padding: 6px 10px; border-radius: 8px; color: inherit !important; text-decoration: none !important; opacity: .84; }
+.dnsm-nav a:not(.btn):hover { background: var(--d-fill); opacity: 1; }
+.dnsm-nav .dnsm-last { margin-left: auto; }
+.dnsm-nav a[aria-current] { font-weight: 700; opacity: 1; }
+.dnsm-nav a[aria-current] .dnsm-i { color: var(--d-accent); }
+
+/* The band that says what this page is about. */
+.dnsm-hero { background: var(--d-tint); border: 1px solid var(--d-edge); border-radius: 14px; margin: 0 0 24px; }
+.dnsm-hero-top { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 16px; padding: 20px; }
+.dnsm-hero-text { flex: 1 1 260px; min-width: 0; }
+.dnsm-hero-text p { margin: 4px 0 0; }
+.dnsm-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 0 !important; max-width: none !important; }
+.dnsm-title h2, .dnsm-title h3, .dnsm-title strong { font-size: 1.5em; font-weight: 700; line-height: 1.25; letter-spacing: -.01em; overflow-wrap: anywhere; min-width: 0; }
+.dnsm-tile { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 48px; height: 48px; border-radius: 12px; background: var(--d-accent); color: var(--d-on); }
+.dnsm-tile .dnsm-i { width: 26px; height: 26px; }
+.dnsm-tile-s { width: 36px; height: 36px; border-radius: 9px; background: var(--d-tint); color: inherit; }
+.dnsm-tile-s .dnsm-i { width: 20px; height: 20px; }
+
+/* Status: always a dot, a colour and a word. */
+.dnsm-pill { display: inline-flex; align-items: center; gap: 7px; padding: 3px 11px 3px 9px; border-radius: 99px; background: var(--mute-bg); color: var(--mute); font-size: .88em; font-weight: 600; line-height: 1.45; letter-spacing: 0; white-space: nowrap; }
+.dnsm-pill::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--mute-dot); }
+.dnsm-pill[data-s=ok] { background: var(--ok-bg); color: var(--ok); } .dnsm-pill[data-s=ok]::before { background: var(--ok-dot); }
+.dnsm-pill[data-s=warn] { background: var(--warn-bg); color: var(--warn); } .dnsm-pill[data-s=warn]::before { background: var(--warn-dot); }
+.dnsm-pill[data-s=bad] { background: var(--bad-bg); color: var(--bad); } .dnsm-pill[data-s=bad]::before { background: var(--bad-dot); }
+/* A record type: one colour for addresses, names, mail and text. */
+.dnsm-type { display: inline-block; min-width: 58px; padding: 3px 8px; border-radius: 6px; background: var(--mute-bg); color: var(--mute); font-size: .84em; font-weight: 700; line-height: 1.5; text-align: center; letter-spacing: .01em; }
+.dnsm-type[data-t=A], .dnsm-type[data-t=AAAA], .dnsm-type[data-t=ALIAS], .dnsm-type[data-t=HTTPS] { background: var(--info-bg); color: var(--info); }
+.dnsm-type[data-t=CNAME], .dnsm-type[data-t=NS], .dnsm-type[data-t=PTR] { background: var(--name-bg); color: var(--name); }
+.dnsm-type[data-t=MX], .dnsm-type[data-t=SRV] { background: var(--warn-bg); color: var(--warn); }
+.dnsm-type[data-t=TXT], .dnsm-type[data-t=CAA], .dnsm-type[data-t=TLSA], .dnsm-type[data-t=SSHFP], .dnsm-type[data-t=DS] { background: var(--text-bg); color: var(--text); }
+
+/* Messages. */
+.dnsm .alert { position: relative; margin: 0 0 20px; padding: 13px 16px 13px 46px; border: 0; border-radius: 10px; background: var(--info-bg); color: var(--info); text-align: left; text-shadow: none; box-shadow: none; }
+.dnsm .alert::before { content: ""; position: absolute; left: 15px; top: 14px; width: 20px; height: 20px; background: currentColor; -webkit-mask: var(--i) center / contain no-repeat; mask: var(--i) center / contain no-repeat; }
+.dnsm .alert-success { background: var(--ok-bg); color: var(--ok); } .dnsm .alert-warning { background: var(--warn-bg); color: var(--warn); } .dnsm .alert-danger { background: var(--bad-bg); color: var(--bad); }
+.dnsm .alert a:not(.btn) { color: inherit !important; font-weight: 700; text-decoration: underline; }
+.dnsm .btn { text-decoration: none !important; }
+.dnsm .alert > :last-child { margin-bottom: 0; } .dnsm .alert .btn-default { border-color: currentColor; }
+
+/* Buttons: the main one keeps the theme's colour. */
+.dnsm .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 42px; margin: 0; padding: 8px 16px; border-radius: 9px; font-size: 1em; font-weight: 600; line-height: 1.35; white-space: normal; text-align: center; text-shadow: none; box-shadow: none; transition: background-color .15s, border-color .15s; }
+.dnsm .btn-sm { min-height: 34px; padding: 5px 11px; border-radius: 8px; font-size: .92em; } .dnsm .btn-sm .dnsm-i { width: 16px; height: 16px; }
+.dnsm .btn-default { background: transparent; border: 1px solid var(--d-strong); color: inherit !important; }
+.dnsm .btn-default:hover, .dnsm .btn-default:focus { background: var(--d-fill); border-color: currentColor; }
+.dnsm .dnsm-quiet { background: transparent; border: 1px solid transparent; color: inherit !important; }
+.dnsm .dnsm-quiet:hover, .dnsm .dnsm-quiet:focus { background: var(--bad-bg); color: var(--bad) !important; }
+.dnsm .btn-danger { background: #b3261e; border: 1px solid #b3261e; color: #fff; }
+.dnsm .btn-danger:hover, .dnsm .btn-danger:focus { background: #8f1d17; border-color: #8f1d17; color: #fff; }
+.dnsm form[data-sent] button[type=submit] { opacity: .6; cursor: progress; }
+.dnsm-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.dnsm-submit { margin-top: 20px; }
+
+/* Sections and panels. */
+.dnsm-section { margin: 32px 0 0; }
+.dnsm-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 20px; margin: 0 0 14px; }
+.dnsm-head p { margin: 0; } .dnsm h3 + p { margin-top: 6px !important; }
+.dnsm-panel { border: 1px solid var(--d-line); border-radius: 12px; padding: 20px; }
+.dnsm-panel > :last-child, .dnsm-panel form > :last-child { margin-bottom: 0; }
+.dnsm-cols { display: grid; gap: 20px; } .dnsm-top { align-items: start; }
+.dnsm-ph { display: flex; align-items: center; gap: 12px; margin: 0 0 12px; }
+.dnsm-ph .dnsm-pill { margin-left: auto; }
+
+/* How much is used. */
+.dnsm-use { margin: 0; } .dnsm-use strong { font-weight: 700; }
+.dnsm progress { -webkit-appearance: none; appearance: none; display: block; width: 100%; height: 8px; margin: 8px 0 0; border: 0; border-radius: 99px; background: var(--d-line); overflow: hidden; color: var(--d-accent); }
+.dnsm progress::-webkit-progress-bar { background: transparent; } .dnsm progress::-webkit-progress-value { background: var(--d-accent); border-radius: 99px; } .dnsm progress::-moz-progress-bar { background: var(--d-accent); border-radius: 99px; }
+.dnsm progress[data-s=warn]::-webkit-progress-value { background: var(--warn-dot); } .dnsm progress[data-s=warn]::-moz-progress-bar { background: var(--warn-dot); }
+.dnsm progress[data-s=bad]::-webkit-progress-value { background: var(--bad-dot); } .dnsm progress[data-s=bad]::-moz-progress-bar { background: var(--bad-dot); }
+.dnsm-head .dnsm-use progress { width: 180px; max-width: 100%; }
+
+/* Lists. */
+.dnsm-list, .dnsm-ns { list-style: none; margin: 0; padding: 0; }
+.dnsm-list { border: 1px solid var(--d-line); border-radius: 12px; }
+.dnsm-list > li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin: 0; padding: 12px 16px; }
+.dnsm-list > li + li { border-top: 1px solid var(--d-line); }
+.dnsm-list .dnsm-grow { flex: 1 1 160px; min-width: 0; overflow-wrap: anywhere; } .dnsm-list .dnsm-grow p { margin: 2px 0 0; }
+.dnsm-ns li { display: flex; align-items: center; gap: 10px; margin: 0; padding: 9px 0; overflow-wrap: anywhere; }
+.dnsm-ns li + li { border-top: 1px solid var(--d-line); }
+.dnsm-ns li > span:last-child { min-width: 0; user-select: all; }
+.dnsm-ns .dnsm-i { opacity: .7; }
+.dnsm-hero .dnsm-use { margin-top: 4px; } .dnsm-hero .dnsm-use progress { max-width: 220px; }
+.dnsm-steps { counter-reset: s; list-style: none; margin: 16px 0 0; padding: 0; }
+.dnsm-steps li { counter-increment: s; display: flex; align-items: flex-start; gap: 12px; margin: 0; padding: 8px 0; }
+.dnsm-steps li::before { content: counter(s); flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--d-accent); color: var(--d-on); font-size: .88em; font-weight: 700; line-height: 26px; text-align: center; }
+.dnsm-empty { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 14px; padding: 16px 20px; border: 1px dashed var(--d-strong); border-radius: 12px; }
+.dnsm-empty p { margin: 0; flex: 1 1 220px; min-width: 0; }
+.dnsm-code { display: block; padding: 11px 14px; margin: 8px 0; border-radius: 9px; background: var(--d-fill); border: 1px solid var(--d-line); user-select: all; }
+
+/* Tables. */
+.dnsm .table { width: 100%; margin: 0; border: 1px solid var(--d-line); border-radius: 12px; border-collapse: separate; border-spacing: 0; background: transparent; color: inherit; }
+.dnsm .table > thead > tr > th { padding: 10px 16px; border: 0; border-bottom: 1px solid var(--d-line); background: var(--d-fill); color: inherit; font-size: .88em; font-weight: 600; text-align: left; vertical-align: middle; }
+.dnsm .table > thead > tr > th:first-child { border-top-left-radius: 11px; } .dnsm .table > thead > tr > th:last-child { border-top-right-radius: 11px; }
+.dnsm .table > tbody > tr > td { padding: 12px 16px; border: 0; background: transparent; color: inherit; vertical-align: middle; }
+.dnsm .table > tbody > tr + tr > td { border-top: 1px solid var(--d-line); }
+.dnsm-dim { opacity: .74; } .dnsm-host { font-weight: 600; }
+.dnsm-to { display: flex; gap: 10px; align-items: flex-start; } .dnsm-to > .dnsm-i { width: 16px; height: 16px; margin-top: .25em; opacity: .62; } .dnsm-to > div { min-width: 0; }
+.dnsm-lock { display: flex; gap: 6px; align-items: flex-start; } .dnsm-lock .dnsm-i { width: 14px; height: 14px; margin-top: .25em; }
+
+/* Forms. */
+.dnsm label { display: block; width: auto; margin: 0 0 6px; padding: 0; border: 0; color: inherit; font-size: 1em; font-weight: 600; }
+.dnsm .form-group { margin: 0 0 18px; }
+.dnsm .form-control { display: block; width: 100%; max-width: 100%; height: auto; min-height: 42px; padding: 8px 12px; border: 1px solid var(--d-strong); border-radius: 9px; background-color: var(--d-field); color: var(--d-field-ink); font-size: 1em; line-height: 1.4; box-shadow: none; }
+.dnsm select.form-control { padding-right: 30px; } .dnsm select.form-control option { background: #fff; color: #1f2430; }
+.dnsm .dnsm-check { display: flex; gap: 11px; align-items: flex-start; margin: 0 0 14px; font-weight: 400; }
+.dnsm input[type=checkbox], .dnsm input[type=radio] { flex: none; position: static; width: 20px; height: 20px; margin: 1px 0 0; accent-color: var(--d-accent); }
+.dnsm-narrow { max-width: 560px; }
+.dnsm-fields { display: grid; gap: 18px; }
+.dnsm details { margin: 18px 0 0; }
+.dnsm summary { display: flex; align-items: center; gap: 8px; padding: 6px 0; cursor: pointer; font-weight: 600; list-style: none; }
+.dnsm summary::-webkit-details-marker { display: none; }
+.dnsm summary > .dnsm-i-turn { width: 16px; height: 16px; transition: transform .18s ease-out; } .dnsm details[open] > summary > .dnsm-i-turn { transform: rotate(90deg); }
+.dnsm details[open] > summary { margin-bottom: 10px; }
+
+/* "Add a record" is a button beside the heading, and opens into a panel above the list. */
+.dnsm-add { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px 20px; align-items: center; }
+.dnsm-add > * { min-width: 0; }
+.dnsm .dnsm-add > details { margin: 0; }
+.dnsm .dnsm-add > details:not([open]) > summary { justify-content: center; min-height: 44px; padding: 8px 16px; border: 1px solid var(--d-strong); border-radius: 9px; }
+.dnsm .dnsm-add > details:not([open]) > summary:hover { background: var(--d-fill); border-color: currentColor; }
+.dnsm .dnsm-add > details:not([open]) > summary h3 { font-size: 1em; font-weight: 600; letter-spacing: 0; }
+.dnsm .dnsm-add > details[open] { padding: 18px 20px 20px; border: 1px solid var(--d-edge); border-radius: 14px; background: var(--d-tint); }
+.dnsm .dnsm-add > details[open] > summary > .dnsm-i-plus { transform: rotate(45deg); transition: transform .18s ease-out; }
+
+.dnsm a:focus-visible, .dnsm button:focus-visible, .dnsm input:focus-visible, .dnsm select:focus-visible, .dnsm textarea:focus-visible, .dnsm summary:focus-visible, .dnsm [tabindex]:focus-visible { outline: 3px solid var(--d-focus); outline-offset: 2px; }
+/* On a phone, a notice above the records is one line that opens. */
+.dnsm details.dnsm-line { margin: 0 0 8px; padding: 0 12px; border-radius: 10px; background: var(--info-bg); color: var(--info); }
+.dnsm details.dnsm-line[data-s=warning] { background: var(--warn-bg); color: var(--warn); } .dnsm details.dnsm-line[data-s=danger] { background: var(--bad-bg); color: var(--bad); }
+.dnsm-line > summary > .dnsm-i-turn { margin-left: auto; } .dnsm-line > summary > span:not(.dnsm-i) { min-width: 0; } .dnsm-line > p { margin: 0; padding: 0 0 10px; }
+@media (min-width: 768px) {
+  .dnsm .dnsm-phone { display: none; }
+  .dnsm-hero-z { display: grid; grid-template-columns: minmax(220px, 1fr) minmax(0, auto); } .dnsm-hero-z > .dnsm-desk { grid-column: 2; grid-row: 1; align-self: center; padding: 16px 20px 16px 0; }
+  .dnsm .dnsm-rec > tbody > tr > td, .dnsm .dnsm-rows > tbody > tr > td { vertical-align: top; } .dnsm .dnsm-rec td.dnsm-actions-cell .dnsm-actions, .dnsm .dnsm-rows td.dnsm-actions-cell .dnsm-actions { margin: -5px 0; }
+  .dnsm-fields { grid-template-columns: 140px minmax(0, 1fr) minmax(0, 1.6fr); }
+  .dnsm-cols { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dnsm-add { grid-template-columns: minmax(0, 1fr) auto; } .dnsm-add > details:not([open]) { grid-column: 2; grid-row: 1; } .dnsm-add > details[open], .dnsm-add > .dnsm-wide { grid-column: 1 / -1; }
+  .dnsm .table .dnsm-actions-cell { width: 1%; text-align: right; } .dnsm .dnsm-actions-cell > .dnsm-help { display: block; min-width: 130px; } .dnsm td.dnsm-actions-cell .dnsm-actions { flex-wrap: nowrap; justify-content: flex-end; }
+  .dnsm .dnsm-w-type { width: 1%; } .dnsm .dnsm-w-name { width: 27%; }
+}
+@media (max-width: 767px) {
+  .dnsm input.form-control, .dnsm select.form-control, .dnsm textarea.form-control { font-size: 16px; min-height: 44px; }
+  .dnsm .btn, .dnsm-nav a:not(.btn), .dnsm summary { min-height: 44px; }
+  .dnsm-hero-top { padding: 16px; } .dnsm-hero-top > .dnsm-actions { flex: 1 1 100%; } .dnsm-hero-top > .dnsm-actions .btn { flex: 1 1 auto; }
+  .dnsm-tile { width: 42px; height: 42px; } .dnsm-title h2, .dnsm-title h3, .dnsm-title strong { font-size: 1.3em; }
+  .dnsm-hero-text { flex-basis: 180px; }
+  /* The menu on one line, with the main button below it. */
+  .dnsm-nav ul { gap: 8px 0; margin: 0; } .dnsm-nav .dnsm-last { flex: 1 1 100%; margin-left: 0; } .dnsm-nav .dnsm-last .btn { width: 100%; }
+  .dnsm-nav li:first-child a { margin-left: -10px; } .dnsm-nav a:not(.btn) > .dnsm-i { display: none; }
+  .dnsm .dnsm-desk { display: none; }
+  .dnsm .dnsm-hero-z { margin-bottom: 8px; } .dnsm-hero-z > .dnsm-hero-top { padding: 10px 12px; gap: 12px; } .dnsm-hero-z .dnsm-tile { width: 36px; height: 36px; } .dnsm-hero-z .dnsm-tile .dnsm-i { width: 20px; height: 20px; }
+  /* "Add a record" and "More" side by side; the open one takes the full width. */
+  .dnsm .dnsm-add { grid-template-columns: minmax(0, 1fr) auto; gap: 8px; } .dnsm-add > * { grid-column: 1 / -1; }
+  .dnsm-add > details:not([open]) { grid-column: 1; } .dnsm-add > details.dnsm-more:not([open]) { grid-column: 2; }
+  .dnsm .dnsm-submit .btn { flex: 1 1 100%; }
+  .dnsm .dnsm-check { padding: 8px 0; margin-bottom: 4px; }
+  .dnsm .table, .dnsm .table > tbody, .dnsm .table > tbody > tr, .dnsm .table > tbody > tr > td { display: block; width: 100%; }
+  .dnsm .table > thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+  .dnsm .table > tbody > tr { padding: 12px 16px; } .dnsm .table > tbody > tr + tr { border-top: 1px solid var(--d-line); }
+  .dnsm .table > tbody > tr > td, .dnsm .table > tbody > tr + tr > td { border: 0; padding: 5px 0; }
+  .dnsm .table > tbody > tr > td:empty { display: none; }
+  /* A record: type and name on one line, what it points to below. */
+  .dnsm .dnsm-rec > tbody > tr { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 12px; align-items: center; }
+  .dnsm .dnsm-rec > tbody > tr > td { grid-column: 1 / -1; } .dnsm .dnsm-rec > tbody > tr > td.dnsm-c1 { grid-column: 1; } .dnsm .dnsm-rec > tbody > tr > td.dnsm-c2 { grid-column: 2; }
+  .dnsm td[data-label]:not([data-plain])::before { content: attr(data-label); display: block; font-size: .85em; opacity: .84; }
+}
+@media (prefers-reduced-motion: reduce) { .dnsm *, .dnsm *::before { transition: none !important; } }
+@media (forced-colors: active) { .dnsm-i, .dnsm .alert::before { forced-color-adjust: none; background: CanvasText; } .dnsm-pill, .dnsm-type, .dnsm .alert { border: 1px solid; } }
+
+
+/* Staff screens in HostBill's admin area: the same parts, closer together, in a colour of their own. */
+.dnsm-staff { --d-accent: #4f46e5; --d-on: #fff; --d-focus: #4338ca; font-size: 14px; color: #1f2430; }
+.dnsm-staff h2 { font-size: 20px; } .dnsm-staff h3 { font-size: 16px; }
+.dnsm-staff .btn { min-height: 36px; padding: 6px 14px; border-radius: 8px; } .dnsm-staff .btn-sm { min-height: 30px; padding: 4px 10px; }
+.dnsm-staff a:not(.btn) { color: #4338ca; }
+.dnsm-staff .dnsm-panel, .dnsm-staff .table, .dnsm-staff .dnsm-list { background: #fff; }
+.dnsm-staff .dnsm-panel { padding: 18px; margin: 0 0 16px; }
+.dnsm-staff .dnsm-hero { margin: 0 0 16px; background: #f3f3fe; border-color: #cfcdf8; } .dnsm-staff .dnsm-hero-top { padding: 16px 18px; } .dnsm-staff .dnsm-title h2, .dnsm-staff .dnsm-title h3, .dnsm-staff .dnsm-title strong { font-size: 20px; }
+.dnsm-staff .dnsm-tile { width: 42px; height: 42px; border-radius: 10px; } .dnsm-staff .dnsm-tile-s { width: 32px; height: 32px; border-radius: 8px; background: #ececfd; color: #4338ca; } .dnsm-staff .dnsm-tile-s .dnsm-i { width: 18px; height: 18px; }
+.dnsm-staff .dnsm-section { margin-top: 24px; }
+.dnsm-staff .table > thead > tr > th { padding: 8px 12px; }
+.dnsm-staff .table > tbody > tr:hover > td { background: var(--d-fill); }
+.dnsm-staff .alert { padding: 11px 14px 11px 42px; margin: 0 0 16px; } .dnsm-staff .alert::before { top: 11px; left: 13px; }
+@media (min-width: 768px) { .dnsm-staff .table > tbody > tr > td { padding: 9px 12px; vertical-align: top; } }
+/* Name and value pairs in columns. */
+.dnsm-kv { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 210px), 1fr)); gap: 14px 24px; margin: 0; } .dnsm-kv dt { font-size: 12.5px; font-weight: 400; opacity: .84; margin: 0; } .dnsm-kv dd { margin: 2px 0 0; font-weight: 600; overflow-wrap: anywhere; } .dnsm-kv dd .dnsm-help { font-weight: 400; }
+@media (max-width: 767px) { .dnsm-staff .table > tbody > tr { padding: 10px 14px; } }
+.dnsm-card { max-width: 980px; padding: 4px 0; } .dnsm-card .dnsm-help { margin-top: 16px; } .dnsm-rule > h3 { margin-bottom: 10px; }
+.dnsm-rule { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--d-line); }
+.dnsm-card .dnsm-kv > div { min-width: 0; } .dnsm-card .dnsm-kv + .dnsm-rule dd { font-weight: 500; } .dnsm-meters dd { font-size: 15px; } .dnsm-meters progress { height: 6px; }
+
+/* What only HostBill's pages have. The main button keeps the theme's look; a theme without one gets ours. */
+a:where(.dnsm .btn-primary), button:where(.dnsm .btn-primary), span:where(.dnsm .btn-primary) { border: 1px solid var(--d-accent); background-color: var(--d-accent); color: var(--d-on); }
+.dnsm progress + .dnsm-help { margin-top: 14px; }
+.dnsm [data-dnsm-message]:focus { outline: none; }
+.dnsm .form-control[aria-invalid=true] { border: 2px solid var(--d-danger); }
+.dnsm-rows .dnsm-host { font-size: 1.08em; }
+.dnsm-add > .dnsm-head { margin: 0; justify-content: flex-start; } .dnsm-add > .dnsm-head .dnsm-help { margin: 0; }
+.dnsm-narrow > h2 { margin-bottom: 14px; }
+.dnsm-one { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; } .dnsm-one > .dnsm-code { flex: 1; min-width: 0; margin: 0; }
+.dnsm-list + .dnsm-panel { margin-top: 20px; }
+.dnsm-hero-z > .dnsm-hero-top { flex-wrap: nowrap; }
+.dnsm-steps li > div { min-width: 0; padding-top: 1px; } .dnsm-steps .dnsm-ns { margin: 4px 0 0; } .dnsm-steps .dnsm-ns li { counter-increment: none; padding: 2px 0; border: 0; } .dnsm-steps .dnsm-ns li::before { content: none; }
+/* The nameservers of a domain: one line that opens. */
+.dnsm .dnsm-nspanel { margin: 0 0 24px; border: 1px solid var(--d-line); border-radius: 12px; }
+.dnsm .dnsm-nspanel > summary { flex-wrap: wrap; gap: 6px 12px; padding: 12px 18px; } .dnsm .dnsm-nspanel[open] > summary { margin: 0; border-bottom: 1px solid var(--d-line); }
+.dnsm-nspanel > summary .dnsm-mono { font-weight: 400; } .dnsm-nspanel > summary > .dnsm-i-turn { margin-left: auto; }
+.dnsm-nspanel > .dnsm-steps { margin: 0; padding: 10px 18px 4px; } .dnsm .dnsm-nspanel > p { margin: 0; padding: 0 18px 14px; }
+/* Staff. */
+.dnsm-names { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr)); gap: 6px 24px; margin: 0; padding: 0; list-style: none; } .dnsm-names li { margin: 0; overflow-wrap: anywhere; }
+.dnsm-staff .dnsm-meters ~ .alert { margin: 18px 0 0; } .dnsm-staff .table + .alert { margin: 16px 0; }
+@media (min-width: 768px) { .dnsm-add .dnsm-fields { grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.35fr); } }
+@media (max-width: 767px) {
+  .dnsm.dnsm-staff .btn { min-height: 44px; }
+  .dnsm-rows .dnsm-actions { gap: 6px; } .dnsm .dnsm-rows .dnsm-actions .btn { padding-left: 10px; padding-right: 10px; } .dnsm-rows .dnsm-actions .dnsm-i-arrow { display: none; }
+  .dnsm .dnsm-nspanel > summary { position: relative; padding-right: 44px; } .dnsm-nspanel > summary > .dnsm-i-turn { position: absolute; right: 18px; top: 50%; margin-top: -8px; } .dnsm-nspanel > summary .dnsm-mono { display: none; } .dnsm .dnsm-nspanel { margin-bottom: 14px; } .dnsm .dnsm-nspanel > summary { padding-top: 6px; padding-bottom: 6px; padding-left: 12px; }
+}

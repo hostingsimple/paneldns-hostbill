@@ -37,7 +37,7 @@ $check('the build step needs nothing else from the workflow', !str_contains($scr
 $work = sys_get_temp_dir() . '/paneldns-zip-' . bin2hex(random_bytes(4));
 mkdir($work);
 try {
-    $own = ['class.paneldns.php', 'admin/class.paneldns_controller.php', 'cron/class.paneldns_controller.php', 'templates/account.tpl', 'templates/service.tpl',
+    $own = ['class.paneldns.php', 'admin/class.paneldns_controller.php', 'cron/class.paneldns_controller.php', 'templates/account.tpl', 'templates/dns.css', 'templates/dns.js', 'templates/service.tpl',
         'widgets/dns_manager/big.png', 'widgets/dns_manager/small.png', 'widgets/dns_manager/widget.dns_manager.php'];
     $shared = ['shared/LicenceCheck.php', 'shared/PanelDnsApi.php'];
     foreach (array_merge(array_map(static fn (string $f): string => "modules/servers/paneldns/{$f}", $own), $shared) as $file) {

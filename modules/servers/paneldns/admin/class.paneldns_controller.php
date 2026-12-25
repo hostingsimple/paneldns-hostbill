@@ -40,7 +40,7 @@ class paneldns_controller extends HBController
                 $this->pdnsSession();
                 $_SESSION['paneldns_staff'][$id] ??= bin2hex(random_bytes(24));
             }
-            $this->template->assign('paneldns_rows', self::pdnsRows($service));
+            $this->pdnsShow($service);
             $this->template->assign('paneldns_link', $service === null ? '' : '?cmd=paneldns&action=paneldns_service&id=' . $id);
             $this->template->assign('custom_template', dirname(__DIR__) . '/templates/account.tpl');
         } catch (\Throwable $e) {
@@ -69,15 +69,14 @@ class paneldns_controller extends HBController
             }
 
             $groups = [];
-            foreach ($service === null ? [] : $service::STAFF_ACTIONS as $name => [$label, $about, $for, $ask]) {
+            foreach ($service === null ? [] : $service::STAFF_ACTIONS as $name => [$label, $about, $for, $ask, $icon]) {
                 $groups[$for]['title']     = $for;
-                $groups[$for]['actions'][] = ['name' => $name, 'label' => $label, 'about' => $about, 'ask' => $ask];
+                $groups[$for]['actions'][] = ['name' => $name, 'label' => $label, 'about' => $about, 'ask' => $ask, 'icon' => $icon];
             }
             foreach ([
                 'paneldns_id'      => $id,
                 'paneldns_token'   => (string) $token,
                 'paneldns_said'    => $said,
-                'paneldns_rows'    => $token === null ? [] : self::pdnsRows($service),
                 'paneldns_groups'  => array_values($groups),
                 'paneldns_expired' => $found,
                 'paneldns_count'   => count($found) === 1 ? '1 account' : count($found) . ' accounts',
@@ -85,6 +84,7 @@ class paneldns_controller extends HBController
             ] as $name => $value) {
                 $this->template->assign($name, $value);
             }
+            $this->pdnsShow($service, $token !== null);
             $this->template->render(dirname(__DIR__) . '/templates/service.tpl', [], true);
         } catch (\Throwable $e) {
             self::pdnsLog('the staff page stopped', $e);
@@ -130,15 +130,18 @@ class paneldns_controller extends HBController
         return is_object($this->module) && method_exists($this->module, 'forService') ? $this->module->forService($id) : null;
     }
 
-    /** @return list<array{label:string, text:string}> */
-    private static function pdnsRows(?object $service): array
+    /** What both templates show: the style and, when $opened, the account. */
+    private function pdnsShow(?object $service, bool $opened = true): void
     {
-        $rows = [];
-        foreach ($service?->adminDetails() ?? ['Problem' => 'HostBill did not give the module this service, so nothing can be shown.'
-            . ' Is a PanelDNS server chosen for it? The server\'s PHP error log may say more.'] as $label => $text) {
-            $rows[] = ['label' => (string) $label, 'text' => (string) $text];
+        $css = @file_get_contents(dirname(__DIR__) . '/templates/dns.css');
+        if ($css === false) {
+            error_log('[paneldns-hostbill] templates/dns.css is missing or cannot be read, so the staff pages have no style');
         }
-        return $rows;
+        $this->template->assign('paneldns_css', (string) $css);
+        $this->template->assign('paneldns_view', !$opened ? [] : ($service?->staffView() ?? [
+            'id' => '', 'status' => 'Problem', 'tone' => 'bad', 'email' => '', 'usage' => [], 'names' => [], 'more' => '', 'missing' => '', 'version' => '',
+            'problem' => 'HostBill did not give the module this service, so nothing can be shown. Is a PanelDNS server chosen for it? The server\'s PHP error log may say more.',
+        ]));
     }
 
     private static function pdnsLog(string $what, \Throwable $e): void
