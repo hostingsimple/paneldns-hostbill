@@ -26,7 +26,7 @@ class PanelDnsApiHb
      * names the integration an org uses from the `paneldns-hostbill/` prefix. Up to 2.5.2 this
      * was a separate constant that always said 1.0.0. Equal to the module class's $version.
      */
-    const MODULE_VERSION = '2.7.0';
+    const MODULE_VERSION = '2.7.1';
 
     /** @var string */ private $baseUrl;
     /** @var string */ private $apiKey;

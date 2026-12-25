@@ -46,7 +46,8 @@ daily task can delete accounts.
 2. Order a service and run Create. Reload it: is **PanelDNS Sub-client ID** filled in?
 3. Open the product's **Client Functions**. Is **DNS Manager** listed? Switch it on.
 4. Sign in as the customer and open it. Do you see a page, not HTML code? Add, change and delete a
-   record. If a form comes back without doing anything, HostBill may want its own form token.
+   record. If a form comes back without doing anything, HostBill may want its own form token. Look at
+   the page on a phone too: each record should be a block with its buttons below it.
 5. Sign in as another customer and open the address of that page. It must not show the first
    customer's domains.
 6. Open the service as staff. Is there a **PanelDNS** panel, and are HostBill's own fields still
@@ -191,7 +192,7 @@ the login.
 that no other live service uses the account. If one does, nothing changes. If the check is not
 possible, the account is suspended and a message asks you to delete it in PanelDNS.
 
-**Grace period.** After the deletion date, HostBill's daily task or **Process Grace Expiry** deletes
+**Grace period.** After the deletion date, HostBill's daily task or **Show Expired Accounts** deletes
 the account and its domains, if the service is still terminated and nothing else uses the account.
 Look in PanelDNS for suspended accounts from time to time.
 
@@ -218,9 +219,9 @@ status, domains and records. **PanelDNS actions** opens a page with:
 | Resend Welcome Email | Sends it again and says when it could not |
 | Resync Status | Shows the account's status and counts |
 | Bulk Sync | Lists the active and suspended services without an account, and what to do for each |
-| Process Grace Expiry | Deletes accounts whose grace period is over |
+| Show Expired Accounts | Lists the accounts whose grace period is over; a second button deletes the ones in the list |
 
-Bulk Sync and Process Grace Expiry work on all services of the same server. Anyone who can open a
+Bulk Sync and Show Expired Accounts work on all services of the same server. Anyone who can open a
 service in HostBill can use the actions.
 
 Services from 2.5.3 or older: the module cannot save moved fields itself, so move them by hand. See
@@ -235,7 +236,8 @@ to staff with its other daily results.
 Customers open it as **DNS Manager** on their service. It has:
 
 - an overview with the number of domains, records and the nameservers;
-- domains: add, delete, import and export a zone file;
+- domains: add, delete, import and export a zone file. An import replaces the domain's records, so
+  the customer has to confirm that the file is complete;
 - records: add, edit and delete A, AAAA, CNAME, MX, TXT, NS, SRV, CAA, PTR, TLSA, SSHFP, HTTPS and
   NAPTR. Other types can be edited but keep their type. Locked records cannot be changed;
 - DNSSEC on and off, with the DS record for the registrar;

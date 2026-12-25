@@ -55,6 +55,7 @@ class paneldns_controller extends HBController
             $id    = is_scalar($_GET['id'] ?? null) ? (int) $_GET['id'] : 0;
             $token = $this->pdnsMayOpen($id);
             $said  = [];
+            $found = [];
             if ($token === null) {
                 $said[]  = ['ok' => false, 'text' => 'Open the service in HostBill first, then use the link in its PanelDNS panel.'];
                 $service = null;
@@ -62,20 +63,25 @@ class paneldns_controller extends HBController
                 $service = $this->pdnsService($id);
                 if ($service !== null && ($_SERVER['REQUEST_METHOD'] ?? '') === 'POST') {
                     $said    = $this->pdnsAct($service, $token);
+                    $found   = $service->expired();
                     $service = $this->pdnsService($id);
                 }
             }
 
-            $actions = [];
-            foreach ($service === null ? [] : $service::STAFF_ACTIONS as $name => [$label, $about]) {
-                $actions[] = ['name' => $name, 'label' => $label, 'about' => $about];
+            $groups = [];
+            foreach ($service === null ? [] : $service::STAFF_ACTIONS as $name => [$label, $about, $for, $ask]) {
+                $groups[$for]['title']     = $for;
+                $groups[$for]['actions'][] = ['name' => $name, 'label' => $label, 'about' => $about, 'ask' => $ask];
             }
             foreach ([
                 'paneldns_id'      => $id,
                 'paneldns_token'   => (string) $token,
                 'paneldns_said'    => $said,
                 'paneldns_rows'    => $token === null ? [] : self::pdnsRows($service),
-                'paneldns_actions' => $actions,
+                'paneldns_groups'  => array_values($groups),
+                'paneldns_expired' => $found,
+                'paneldns_count'   => count($found) === 1 ? '1 account' : count($found) . ' accounts',
+                'paneldns_ids'     => implode(',', array_column($found, 'id')),
             ] as $name => $value) {
                 $this->template->assign($name, $value);
             }
@@ -94,7 +100,10 @@ class paneldns_controller extends HBController
         if (!is_string($sent) || !hash_equals($token, $sent)) {
             return [['ok' => false, 'text' => 'This page had expired, so nothing was done. Please try again.']];
         }
-        return is_string($action) ? $service->staffAction($action) : [];
+        // GRACE-LIST-01: the services in the list that staff confirmed.
+        $ids = $_POST['paneldns_services'] ?? '';
+        $ids = is_string($ids) && preg_match('/^\d{1,10}(,\d{1,10}){0,99}$/D', $ids) === 1 ? array_map('intval', explode(',', $ids)) : [];
+        return is_string($action) ? $service->staffAction($action, $ids) : [];
     }
 
     /** The form token of a service this person opened before, or null. */

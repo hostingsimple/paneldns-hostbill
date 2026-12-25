@@ -3,8 +3,8 @@
     <table cellspacing="0" cellpadding="4">
         {foreach from=$paneldns_rows item=row}
         <tr>
-            <th align="left" valign="top">{$row.label|escape}</th>
-            <td>{$row.text|escape}</td>
+            <th align="left" valign="top" style="white-space:nowrap;">{$row.label|escape}</th>
+            <td style="word-break:break-word;">{$row.text|escape}</td>
         </tr>
         {/foreach}
     </table>
