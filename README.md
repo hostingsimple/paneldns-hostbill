@@ -50,6 +50,7 @@ daily task can delete accounts.
    main buttons have your theme's colour, and is every text easy to read? Look at the page on a phone
    too: each record should be a block with its buttons below it.
    Press **Open DNS control panel**: are you signed in, and does the browser show your own address?
+   Press it on a domain's page too: does the panel open at that domain?
 5. Sign in as another customer and open the address of that page. It must not show the first
    customer's domains.
 6. Open the service as staff. Is there a **PanelDNS** panel, and do HostBill's own fields still look
@@ -258,7 +259,8 @@ to staff with its other daily results.
 Customers open it as **DNS Manager** on their service. It has:
 
 - **Open DNS control panel**, the main button: it signs the customer in to the full panel, where
-  everything can be done. They see [your portal address](#choosing-the-hostname) there;
+  everything can be done. On a domain's page it opens that domain (PanelDNS 3.245.0 or later). They
+  see [your portal address](#choosing-the-hostname) there;
 - **Quick edit**, for a small change without leaving HostBill. The rest of this list is part of it.
   If the panel does not open, the customer is offered Quick edit;
 - an overview with the number of domains, records and the nameservers;
