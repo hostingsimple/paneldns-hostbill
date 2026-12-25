@@ -150,7 +150,7 @@ trait PanelDnsZonePagesHb
                 'record.deleted' => 'hist_deleted',
                 default          => 'hist_changed',
             })) . ' ' . $this->typeHtml($type) . '</div> <div class="dnsm-mono">' . $this->hostHtml($name, $zoneName) . '</div>'
-            . ($renamed ? '<div class="dnsm-help">' . $this->th('hist_was_name', ['name' => self::fullName((string) $before['name'], $zoneName)]) . '</div>' : '')
+            . ($renamed ? '<div class="dnsm-help">' . $this->th('hist_was_name', ['name' => self::fullName((string) ($before['name'] ?? '@'), $zoneName)]) . '</div>' : '')
             . (!empty($row['undo_of']) ? '<div class="dnsm-help">' . $this->th('hist_is_undo') . '</div>' : '')
             . '</td><td role="cell" data-label="' . $this->th('value') . '" data-plain><div' . ($both ? ' class="dnsm-diff"' : '') . '>' . $side($before, 'hist_before') . $side($after, 'hist_after')
             . '</div></td><td role="cell" class="dnsm-actions-cell">' . $undo . '</td></tr>';

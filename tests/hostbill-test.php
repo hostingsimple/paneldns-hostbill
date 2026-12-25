@@ -546,6 +546,7 @@ check('odd events do not fail and change nothing', $w->calls === []);
 $ann  = ['id' => 5, 'type' => 'Personal', 'companyname' => '', 'firstname' => 'Ann', 'lastname' => 'Bell', 'email' => 'client@example.com'];
 $edit = static function (array $change, array $rows) use ($ann): array {
     [$m, $w] = plainModule($rows);
+    $w->subs[43] = ['id' => 43, 'name' => 'Ann Bell'] + $w->subs[42];
     $m->after_clientedit(['previous' => $ann, 'new' => $change + $ann]);
     return [$w->changes(), $w];
 };

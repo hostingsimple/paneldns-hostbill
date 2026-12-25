@@ -132,13 +132,17 @@ final class PanelDnsEmailSetupHb
 
     /**
      * $spf with $include added in front of its "all" or "redirect"; $spf itself when it is
-     * there already; null when that would need more lookups than SPF allows.
+     * there already. One that is there with a "?", "~" or "-" becomes a plain one: the first
+     * match counts, so a second one after it would do nothing. Null when that would need more lookups than SPF allows.
      */
     public static function mergeSpf(string $spf, string $include): ?string
     {
         $terms = preg_split('/\s+/', trim($spf)) ?: [];
         foreach ($terms as $t) {
             if (strtolower(ltrim($t, '+')) === $include) return $spf;
+        }
+        foreach ($terms as $n => $t) {
+            if (strtolower(ltrim($t, '?~-')) === $include) return implode(' ', array_replace($terms, [$n => $include]));
         }
         $lookups = array_filter($terms, static fn (string $t) => preg_match('/^[+\-~?]?(include:|a([:\/]|$)|mx([:\/]|$)|ptr(:|$)|exists:)|^redirect=/i', $t) === 1);
         if (count($lookups) >= self::SPF_LOOKUPS) return null;

@@ -341,7 +341,8 @@ Customers open it as **DNS Manager** on their service. It has:
   import replaces the domain's records, so the customer has to confirm that the file is complete;
 - records: search, add, edit and delete A, AAAA, CNAME, ALIAS, MX, TXT, NS, SRV, CAA, PTR, TLSA, SSHFP,
   HTTPS and NAPTR. Other types can be edited but keep their type. Locked records cannot be changed;
-- copy records: looks up the records a domain has now, so that they can be added before it moves;
+- copy records: looks up the records a domain has now, so that they can be added before it moves, up to
+  20 at a time;
 - nameservers: where the domain points now, and how to change that. See "Nameservers";
 - email service: the records for Google Workspace or Microsoft 365. Each change is shown first;
 - web redirects, if your PanelDNS plan has them;

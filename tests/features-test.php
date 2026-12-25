@@ -127,6 +127,29 @@ check('only records from the lookup can be added', $w->changes() === []);
 $page = submit($m, ['pdns_action' => 'do-scan-add', 'zone_id' => '1', 'pick' => array_column(array_filter($picks, static fn ($p) => isset($p[2])), 1)]);
 check('the ticked records are added, and no other', $w->changes() === ['POST /api/v1/zones/1/records', 'POST /api/v1/zones/1/records'] && in_array('198.51.100.7', array_column($w->records[1], 'content'), true) && !in_array('mx.old.example', array_column($w->records[1], 'content'), true));
 
+// What is made here has to be what the owner made: a "*" record answers for every name.
+$rowsOf = static fn (array $scan): array => array_map(static fn ($r) => $r['name'] . ' ' . $r['type'] . ' ' . $r['content'], $scan['rows']);
+$under  = static fn (string $name): bool => str_ends_with($name, '.mine.example');
+PanelDnsLookupHb::$resolver = static fn (string $name, string $type): array => $under($name) && $type === 'CNAME' ? [['type' => 'CNAME', 'target' => 'host.other.example']] : [];
+check('a "*" CNAME is copied once, not for each name', $rowsOf(PanelDnsLookupHb::scan('mine.example')) === ['* CNAME host.other.example']);
+$turn = 0;
+PanelDnsLookupHb::$resolver = static function (string $name, string $type) use ($under, &$turn): array {
+    $two = [['type' => 'A', 'ip' => '198.51.100.1'], ['type' => 'A', 'ip' => '198.51.100.2']];
+    return $under($name) && $type === 'A' ? ($turn++ % 2 ? array_reverse($two) : $two) : [];
+};
+check('also when its addresses come in another order each time', count(PanelDnsLookupHb::scan('mine.example')['rows']) === 2);
+PanelDnsLookupHb::$resolver = static fn (string $name, string $type): array => $type !== 'TXT' ? [] : ($name === '_dmarc.mine.example' ? [['type' => 'TXT', 'txt' => 'v=DMARC1; p=none']]
+    : ($under($name) ? [['type' => 'TXT', 'txt' => 'v=spf1 -all']] : []));
+$rows = $rowsOf(PanelDnsLookupHb::scan('mine.example'));
+sort($rows);
+check('the same for a "*" text, and a text of its own is still found', $rows === ['* TXT v=spf1 -all', '_dmarc TXT v=DMARC1; p=none']);
+
+[$m, $w] = $new();
+$dns(['mine.example TXT' => array_map(static fn (int $i): array => ['type' => 'TXT', 'txt' => "text-{$i}"], range(1, 45))]);
+preg_match_all('/name="pick\[\]" value="(\w+)"/', submit($m, ['pdns_action' => 'do-scan', 'zone_id' => '1']), $all);
+$page = submit($m, ['pdns_action' => 'do-scan-add', 'zone_id' => '1', 'pick' => $all[1]]);
+check('at most 20 records are added at a time, and the page says how many are left', count($all[1]) === 45 && count($w->changes()) === 20 && has($page, PanelDnsLangHb::t('not_tried', ['count' => 25])));
+
 // ── Google Workspace and Microsoft 365 ─────────────────────────────────
 
 [$m, $w] = $new();
@@ -142,6 +165,7 @@ unset($w->records[1][16]);
 submit($m, ['pdns_action' => 'do-email', 'zone_id' => '1', 'pdnsmail' => 'google', 'plan' => $plan, 'replace_ok' => '1']);
 $mx = array_values(array_filter($w->records[1], static fn ($r) => $r['type'] === 'MX'));
 check('then the domain has Google\'s mail server only, and the other records', count($mx) === 1 && $mx[0]['content'] === 'smtp.google.com' && isset($w->records[1][11], $w->records[1][13], $w->records[1][15]));
+check('an SPF record that has the service as "neutral" gets a plain one in its place', PanelDnsEmailSetupHb::mergeSpf('v=spf1 ?include:_spf.google.com ~all', 'include:_spf.google.com') === 'v=spf1 include:_spf.google.com ~all');
 check('Microsoft 365 needs the customer\'s own mail server name', has($look($m, 'email', ['pdnsmail' => 'microsoft', 'pdnsmx' => 'evil.example']), 'alert-danger') && has($look($m, 'email', ['pdnsmail' => 'microsoft', 'pdnsmx' => 'mine-example.mail.protection.outlook.com']), 'spf.protection.outlook.com'));
 
 // ── Change the nameservers ──────────────────────────────────────────────
@@ -382,6 +406,13 @@ check('an account that an earlier Create made is used, not made again', $m->Crea
 [$m, $w] = $second([row(6, ['option5' => '42']), row(7, ['option5' => '']), row(8, ['option5' => '601'], ['client_id' => 9])]);
 $w->subs[601] = ['id' => 601, 'name' => 'Ann Bell (service #7)', 'status' => 'active', 'same_client_as_sub_client_id' => 42];
 check('but never one that another service has', $m->Create() && $m->field('option5') === '600');
+[$m, $w] = $new();
+$w->subs[42]['name'] = 'Ann Bell (service #7)';
+$m->clientChanged(['id' => 5, 'firstname' => 'Ann', 'lastname' => str_repeat('x', 200)]);
+check('a new client name keeps the number of the service', str_ends_with($w->subs[42]['name'], 'xx (service #7)') && mb_strlen($w->subs[42]['name']) <= 128);
+[$m, $w] = $new();
+$m->clientChanged(['id' => 5, 'firstname' => 'Ann', 'lastname' => 'Smith']);
+check('and the first account has none', $w->subs[42]['name'] === 'Ann Smith');
 [$m, $w] = $second($rows);
 $w->set['POST /api/v1/sub-clients'] = static fn ($b): array => $taken($b) ?? [503, 'gone'];
 check('without a clear answer it asks to run Create again', !$m->Create() && has($m->said(), 'Run Create again') && $m->field('option5') === '');

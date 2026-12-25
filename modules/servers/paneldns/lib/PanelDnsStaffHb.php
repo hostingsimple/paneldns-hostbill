@@ -49,9 +49,8 @@ trait PanelDnsStaffHb
 
         // The service's number in the name tells the two apart, and finds an account that an
         // earlier Create made when its answer never arrived.
-        $tag  = "(service #{$serviceId})";
-        $name = self::clientName($this->client_data);
-        $name = trim(mb_substr($name !== '' ? $name : 'DNS', 0, self::NAME_MAX - 1 - strlen($tag), 'UTF-8')) . ' ' . $tag;
+        $tag  = self::serviceTag($serviceId);
+        $name = self::taggedName(self::clientName($this->client_data), $tag);
 
         $list = $this->api->getAllPages('/api/v1/sub-clients', ['search' => $tag], 5);
         $rows = $this->serviceRows();
@@ -80,6 +79,16 @@ trait PanelDnsStaffHb
         return $stop($resp['ok'] || (int) $resp['status'] === 0 || (int) $resp['status'] >= 500
             ? 'PanelDNS gave no clear answer, so the account of this second DNS service may or may not exist. Run Create again: it looks for that account first.'
             : 'could not create the second sub-client: ' . self::plain((string) $resp['error']));
+    }
+
+    private static function serviceTag(int $serviceId): string
+    {
+        return "(service #{$serviceId})";
+    }
+
+    private static function taggedName(string $name, string $tag): string
+    {
+        return trim(mb_substr($name !== '' ? $name : 'DNS', 0, self::NAME_MAX - 1 - strlen($tag), 'UTF-8')) . ' ' . $tag;
     }
 
     /** The account of this client's oldest other live service on this server, or 0. */

@@ -1934,7 +1934,13 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         if (!$this->api || $id <= 0 || $name === '' || (int) ($new['id'] ?? $this->clientId()) !== $this->clientId()) {
             return false;
         }
-        $resp = $this->api->patchSubClient($id, ['name' => $name]);
+        // SECOND-SERVICE-01: a second account keeps the number of its service in its name.
+        $tag  = self::serviceTag($this->serviceId());
+        $resp = $this->api->get("/api/v1/sub-clients/{$id}");
+        if ($resp['ok']) {
+            $second = str_ends_with((string) ($resp['data']['name'] ?? ''), $tag);
+            $resp   = $this->api->patchSubClient($id, ['name' => $second ? self::taggedName($name, $tag) : $name]);
+        }
         if (!$resp['ok']) {
             $this->staffLog("the new client name was not saved for sub-client #{$id}: " . $resp['error']);
         }
