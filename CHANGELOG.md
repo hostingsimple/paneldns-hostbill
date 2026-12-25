@@ -1,5 +1,40 @@
 # Changelog
 
+## v2.8.0 — 2026-12-25
+
+A new look for the customer and staff pages. **Nobody has run this version inside a real HostBill
+yet**: README.md has a list to go through on a test copy. No setting or saved field changed.
+
+**The main button has changed (PANEL-FIRST-01).** It is now **Open DNS control panel**, on every page
+of the customer's DNS manager. It signs the customer in to the full panel, as the link to the full DNS
+panel did before. The pages inside HostBill are all still there, now called **Quick edit**.
+
+Upgrading: copy all files. The look is in two new ones, `templates/dns.css` and `templates/dns.js`.
+More customers will now open the panel, so check first which address they see there: see "Choosing the
+hostname" in README.md.
+
+### Customers
+
+- **If the panel does not open**, the page says so and offers Quick edit, for the same domain.
+- **Records come first on a phone (PHONE-FIRST-01).** A notice and the nameservers are one line each
+  that opens, and Download, Import and Delete are behind "More", next to "Add a record".
+- **One look for all pages (LOOK-01).** Every page has the same menu line and a heading with its main
+  button. Each status has a colour and a word. The main colour comes from your own theme, and the
+  pages follow a dark theme.
+- **Records** read as type, name and value. The form for a new record opens from a button above the
+  list, and changing a record uses the same place. The TTL shows only when it is not 3600.
+- **Delete asks on a page of its own (DELETE-ASK-01)**, for a domain and for a record. It no longer
+  depends on a pop-up of the browser, which did not ask at all without JavaScript.
+- **Add a domain** lists the customer's domains with a button each, and leaves out those that are
+  here already.
+- **Import** is also on the page of a domain, with that domain chosen. Export is now called Download.
+- A second click no longer sends a form twice.
+
+### Staff
+
+- The PanelDNS panel is one card with the status, the use of the plan and the domains.
+- Expired accounts are in a table, with the button that deletes them below it.
+
 ## v2.7.1 — 2026-12-25
 
 Makes the screens easier and safer to use. **Nobody has run this version inside a real HostBill

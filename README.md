@@ -46,12 +46,14 @@ daily task can delete accounts.
 2. Order a service and run Create. Reload it: is **PanelDNS Sub-client ID** filled in?
 3. Open the product's **Client Functions**. Is **DNS Manager** listed? Switch it on.
 4. Sign in as the customer and open it. Do you see a page, not HTML code? Add, change and delete a
-   record. If a form comes back without doing anything, HostBill may want its own form token. Look at
-   the page on a phone too: each record should be a block with its buttons below it.
+   record. If a form comes back without doing anything, HostBill may want its own form token. Do the
+   main buttons have your theme's colour, and is every text easy to read? Look at the page on a phone
+   too: each record should be a block with its buttons below it.
+   Press **Open DNS control panel**: are you signed in, and does the browser show your own address?
 5. Sign in as another customer and open the address of that page. It must not show the first
    customer's domains.
-6. Open the service as staff. Is there a **PanelDNS** panel, and are HostBill's own fields still
-   there? Try each action. Try it too as staff with fewer rights.
+6. Open the service as staff. Is there a **PanelDNS** panel, and do HostBill's own fields still look
+   and work as before? Try each action. Try it too as staff with fewer rights.
 7. Did the welcome email arrive, and is it in HostBill's email log?
 8. Let the daily tasks run. Does the staff email have a part that starts with "PanelDNS, server"?
 9. Terminate a service with a grace period of 1 day. Is **Deletion Date** saved? Is the account
@@ -100,7 +102,7 @@ offers the **billing** preset, use it. Otherwise choose:
 
    | Field | What to enter |
    |---|---|
-   | Hostname | The address of your PanelDNS, for example `https://my.paneldns.io`. HTTPS only, with a valid certificate, and not a private address. |
+   | Hostname | **Your own portal address**, for example `https://dns.yourbrand.com`: customers see it. See [Choosing the hostname](#choosing-the-hostname). HTTPS only, with a valid certificate, and not a private address. |
    | Access hash | The whole API token, for example `12\|pdns_…` |
    | Password | Leave empty. Put the token here only if Test Connection says that no token is set. |
 
@@ -109,6 +111,26 @@ offers the **billing** preset, use it. Otherwise choose:
    Without one, new domains are saved but do not work.
 6. On each product, open **Client Functions** and switch on **DNS Manager**. Customers do not see
    it before that. If it is not listed, refresh the list of functions.
+
+### Choosing the hostname
+
+**Do this before customers use the module.** The main button of their pages, **Open DNS control
+panel**, signs them in to PanelDNS, and their browser shows the address of that page.
+
+**Recommended: your own portal address**, for example `dns.yourbrand.com`.
+
+1. Set it up in PanelDNS under **Settings → Branding** and wait until it is verified and active
+   ([White-labelling](https://devdocs.paneldns.com/portal/white-labelling)). Before that, HTTPS does
+   not work on it.
+2. Enter it as the hostname of the App.
+3. Sign in as a customer and press **Open DNS control panel**. Does the browser show your address?
+
+Customers then see only your brand. A recent PanelDNS uses your verified portal address for the
+sign-in link even when the hostname here is another one. An older PanelDNS uses the hostname you
+enter here.
+
+**Otherwise** enter the address PanelDNS gave you, for example `https://my.paneldns.io`. Everything
+works, but a customer who opens the DNS control panel may see that address.
 
 ## Product settings
 
@@ -235,15 +257,21 @@ to staff with its other daily results.
 
 Customers open it as **DNS Manager** on their service. It has:
 
+- **Open DNS control panel**, the main button: it signs the customer in to the full panel, where
+  everything can be done. They see [your portal address](#choosing-the-hostname) there;
+- **Quick edit**, for a small change without leaving HostBill. The rest of this list is part of it.
+  If the panel does not open, the customer is offered Quick edit;
 - an overview with the number of domains, records and the nameservers;
-- domains: add, delete, import and export a zone file. An import replaces the domain's records, so
-  the customer has to confirm that the file is complete;
+- domains: add, delete, import and download a zone file. Delete asks first on a page of its own. An
+  import replaces the domain's records, so the customer has to confirm that the file is complete;
 - records: add, edit and delete A, AAAA, CNAME, MX, TXT, NS, SRV, CAA, PTR, TLSA, SSHFP, HTTPS and
   NAPTR. Other types can be edited but keep their type. Locked records cannot be changed;
-- DNSSEC on and off, with the DS record for the registrar;
-- a link to the full DNS panel.
+- DNSSEC on and off, with the DS record for the registrar.
 
 A suspended customer can look but not change anything.
+
+The pages take the colour of their main buttons from your theme and follow a dark theme. The rest of
+the look is in `templates/dns.css`; an update of the module replaces that file.
 
 ## Security
 
@@ -271,6 +299,7 @@ php tests/zip-test.php      # builds the release ZIP; needs bash and zip
 modules/servers/paneldns/class.paneldns.php   the module, with the events
 modules/servers/paneldns/widgets/dns_manager/ the customer's page
 modules/servers/paneldns/admin/, templates/   the staff panel and actions
+modules/servers/paneldns/templates/dns.css    the look of all pages; dns.js goes with it
 modules/servers/paneldns/cron/                the daily task
 shared/PanelDnsApi.php                        the API client
 shared/LicenceCheck.php                       checks the PanelDNS subscription before Create

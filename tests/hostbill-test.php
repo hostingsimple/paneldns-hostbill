@@ -300,7 +300,7 @@ foreach (['big' => 24, 'small' => 16] as $icon => $size) {
 
 $_SERVER['REQUEST_URI'] = '/clientarea/services/dns/7/?widget=dns_manager&id=7';
 [$m, $w] = service();
-$_GET = ['pdns' => 'zones'];
+$_GET = ['pdns' => 'zone-delete', 'zone' => '1'];
 $page = $widget->clientFunction($m);
 check('clientFunction() returns the DNS manager as text', is_string($page) && has($page, 'mine.example', 'widget=dns_manager') && hasNone($page, 'theirs.example', 'PanelDNS'));
 $_POST = ['pdns_action' => 'do-zone-delete', 'zone_id' => '1', 'csrf' => 'wrong'];
@@ -413,7 +413,8 @@ $w->subs[42]['email'] = '<b>x</b>@example.com';
 $open($c);
 $panel = $t->html($t->vars['custom_template']);
 check('accountdetails() gives HostBill a custom_template that exists', is_subclass_of($c, 'HBController') && is_file($t->vars['custom_template']) && $t->rendered === null);
-check('the panel shows the account, escaped', has($panel, 'Sub-client ID', '>42<', 'mine.example', '&lt;b&gt;x&lt;/b&gt;') && !has($panel, '<b>'));
+check('the panel shows the account, escaped', has($panel, 'Sub-client ID', 'Sub-client ID 42<', 'mine.example', '&lt;b&gt;x&lt;/b&gt;') && !has($panel, '<b>') && has($panel, '<progress max="5"', 'data-s="ok">Active<'));
+check('with the style of the customer\'s pages', has($panel, '<style>' . file_get_contents(MODULE_DIR . '/templates/dns.css') . '</style>'));
 check('and links to the actions, with no form inside HostBill\'s own', has($panel, 'href="?cmd=paneldns&amp;action=paneldns_service&amp;id=7"') && hasNone($panel, '<form', '<button', '<input'));
 check('it shows no password', !has($panel, 'secret'));
 check('opening the service changes nothing', $w->changes() === []);
@@ -441,8 +442,8 @@ $_GET['paneldns_action'] = 'grace';
 check('a link does nothing, only the form', hasNone($visit($m, 7), 'Grace Expiry:', 'had expired') && $w->changes() === []);
 $w->subs[43] += ['name' => 'O\'Neil <b>', 'email' => 'o@example.com'];
 $page = $visit($m, 7, $say('grace'));
-check('Show Expired Accounts lists them and deletes nothing', $w->changes() === [] && has($page, 'Service #30: sub-client #43 (O&#039;Neil &lt;b&gt;, o@example.com), deletion date ' . date('Y-m-d'), 'value="grace-delete"', 'name="paneldns_services" value="30"', 'Delete 1 account<'));
-check('the page has that button only after the list', hasNone($visit($m, 7), 'grace-delete', 'btn-danger') && hasNone($visit($m, 7, $say('resync')), 'grace-delete'));
+check('Show Expired Accounts lists them and deletes nothing', $w->changes() === [] && has($page, '<strong>#30</strong>', '>43<', '>O&#039;Neil &lt;b&gt;, o@example.com<', '>' . date('Y-m-d') . '<', 'value="grace-delete"', 'name="paneldns_services" value="30"', 'Delete 1 account<'));
+check('the page has that button only after the list', hasNone($visit($m, 7), 'grace-delete', '<button type="submit" class="btn btn-danger"') && hasNone($visit($m, 7, $say('resync')), 'grace-delete'));
 foreach (['no list' => [], 'an empty one' => ['paneldns_services' => ''], 'text' => ['paneldns_services' => '30,x'], 'an array' => ['paneldns_services' => ['30']], 'other services' => ['paneldns_services' => '7,8,31']] as $what => $sent) {
     $visit($m, 7, $say('grace-delete', $sent));
     check("nothing is deleted with {$what}", $w->changes() === []);
@@ -462,7 +463,7 @@ check('the page says which actions are for the whole server', strpos($page, 'Thi
 [$m, $w] = plainModule([$mine(), row(8, ['option5' => '43'])]);
 $_SESSION['paneldns_staff'] = [7 => $token];
 $page = $visit($m, 8, $say('resync'));
-check('a service this person did not open first is refused', has($page, 'Open the service in HostBill first') && hasNone($page, '<form', 'Sub-client ID') && $w->calls === [] && ApiWrapper::$calls === []);
+check('a service this person did not open first is refused', has($page, 'Open the service in HostBill first') && hasNone($page, '<form', 'ub-client ID', 'Account</h3>', '<span class="dnsm-pill"') && $w->calls === [] && ApiWrapper::$calls === []);
 [$c, $t] = $admin($m);
 $c->authorization = new class { public function get_login_status() { return false; } };
 $_GET = ['id' => '7'];
