@@ -19,7 +19,7 @@ final class PanelDnsLookupHb
 {
     /** No new lookup starts after this many seconds. */
     const SECONDS      = 8.0;
-    const MAX_LOOKUPS  = 110;
+    const MAX_LOOKUPS  = 111;
     const MAX_ROWS     = 50;
     const MAX_EXTRA    = 10;
     const MAX_FAILURES = 3;
