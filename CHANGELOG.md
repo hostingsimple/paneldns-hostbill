@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.9.1 — 2026-12-25
+
+One small fix. **Nobody has run this version inside a real HostBill yet.** No setting or saved field
+changed.
+
+- **Copy the records of a domain (SCAN-01)** now has room for one more lookup. For a domain with four or
+  more other host names of its own, such as several mail servers, the last lookup could be left out. The
+  page then said that some records may be missing.
+
 ## v2.9.0 — 2026-12-25
 
 More that customers can do in Quick edit, and more for staff and billing. **Nobody has run this version

@@ -144,6 +144,9 @@ $rows = $rowsOf(PanelDnsLookupHb::scan('mine.example'));
 sort($rows);
 check('the same for a "*" text, and a text of its own is still found', $rows === ['* TXT v=spf1 -all', '_dmarc TXT v=DMARC1; p=none']);
 
+$dns(['mine.example MX' => array_map(static fn (int $i): array => ['type' => 'MX', 'pri' => $i, 'target' => "mx{$i}.mine.example"], range(1, 4))]);
+check('there are enough lookups for four mail servers of the domain itself', PanelDnsLookupHb::scan('mine.example')['complete']);
+
 [$m, $w] = $new();
 $dns(['mine.example TXT' => array_map(static fn (int $i): array => ['type' => 'TXT', 'txt' => "text-{$i}"], range(1, 45))]);
 preg_match_all('/name="pick\[\]" value="(\w+)"/', submit($m, ['pdns_action' => 'do-scan', 'zone_id' => '1']), $all);
