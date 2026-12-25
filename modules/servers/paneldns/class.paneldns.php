@@ -44,6 +44,15 @@
 // includes/modules/Hosting/paneldns/, so __DIR__ points there.
 require_once __DIR__ . '/../../../shared/PanelDnsApi.php';
 require_once __DIR__ . '/../../../shared/LicenceCheck.php';
+require_once __DIR__ . '/lib/PanelDnsLangHb.php';
+require_once __DIR__ . '/lib/PanelDnsTextHb.php';
+require_once __DIR__ . '/lib/PanelDnsRecordHb.php';
+require_once __DIR__ . '/lib/PanelDnsLookupHb.php';
+require_once __DIR__ . '/lib/PanelDnsEmailSetupHb.php';
+require_once __DIR__ . '/lib/PanelDnsRecordPagesHb.php';
+require_once __DIR__ . '/lib/PanelDnsSetupPagesHb.php';
+require_once __DIR__ . '/lib/PanelDnsZonePagesHb.php';
+require_once __DIR__ . '/lib/PanelDnsStaffHb.php';
 
 /** Stands in for Observer below when this HostBill has none. */
 interface PanelDnsNoEventsHb
@@ -60,6 +69,11 @@ class_alias(
 
 class paneldns extends HostingModule implements PanelDnsEventsHb
 {
+    use PanelDnsRecordPagesHb;
+    use PanelDnsSetupPagesHb;
+    use PanelDnsZonePagesHb;
+    use PanelDnsStaffHb;
+
     /** Displayed in HostBill admin when choosing a module. */
     protected $description = 'PanelDNS — Sub-client DNS Hosting (Reseller)';
 
@@ -67,7 +81,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * Module version — bump in lockstep with the repo release tag and
      * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
      */
-    protected $version = '2.8.1';
+    protected $version = '2.9.0';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
@@ -79,6 +93,20 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      */
     const PASSWORD_MIN = 15;
     const PASSWORD_MAX_BYTES = 72;
+
+    /** SEARCH-01: rows on one page. PanelDNS pages domains at a fixed 50. */
+    const ZONES_SHOWN   = 50;
+    const RECORDS_SHOWN = 100;
+    const HISTORY_SHOWN = 25;
+
+    /** SEARCH-01: with this many rows or fewer there is no search field. */
+    const SEARCH_FROM = 10;
+
+    /** REDIRECT-ZONE-01: names between a redirect's address and its domain. */
+    const REDIRECT_LABELS = 5;
+
+    /** METERED-01: services asked about in one daily task; 1.2 seconds each. */
+    const METERED_PER_RUN = 150;
 
     /** PanelDNS's limits for a sub-client: name, zone_limit, max_records. */
     const NAME_MAX    = 128;
@@ -133,6 +161,10 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         'option15' => ['name' => 'Records for New Domains (name type value, separated by |)', 'value' => '', 'type' => 'input', 'default' => ''],
         'option16' => ['name' => 'Welcome Email Subject (empty = standard)', 'value' => '', 'type' => 'input', 'default' => ''],
         'option17' => ['name' => 'Welcome Email Text (empty = standard; | starts a new line)', 'value' => '', 'type' => 'input', 'default' => ''],
+        // New in 2.9.0. All off, so an update changes nothing.
+        'option18' => ['name' => 'Customers Can Change Nameservers of Domains Registered Here', 'value' => '0', 'type' => 'check', 'default' => '0'],
+        'option19' => ['name' => 'Report Usage for Metered Billing (domains and records, once a day)', 'value' => '0', 'type' => 'check', 'default' => '0'],
+        'option20' => ['name' => 'Log Every PanelDNS Call (without tokens or passwords)', 'value' => '0', 'type' => 'check', 'default' => '0'],
     ];
 
     /**
@@ -249,7 +281,26 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
     protected function makeApi(string $baseUrl, string $token): PanelDnsApiHb
     {
-        return new PanelDnsApiHb($baseUrl, $token, PanelDnsApiHb::MODE_RESELLER);
+        return new PanelDnsApiHb($baseUrl, $token, PanelDnsApiHb::MODE_RESELLER, $this->logApiCall(...));
+    }
+
+    /**
+     * API-LOG-01 (2.9.0): one line per call to PanelDNS, when the product says so, in HostBill's
+     * log of the service. PanelDnsApiHb leaves out the token, passwords, sign-in links and what a
+     * successful call answered.
+     *
+     * It goes where accountLog() puts it.
+     *
+     * @internal public for unit testing.
+     */
+    public function logApiCall(string $action, array $request, mixed $answer): void
+    {
+        if (!$this->optionOn('option20')) {
+            return;
+        }
+        $json = static fn (mixed $v): string => (string) json_encode($v, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE);
+        $line = 'PanelDNS call: ' . $action . ($request === [] ? '' : ' ' . $json($request)) . ' => ' . $json($answer);
+        $this->accountLog(mb_substr((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $line), 0, 1000, 'UTF-8'));
     }
 
     /** Called when staff press "Test Connection" on the App. */
@@ -398,6 +449,17 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             'active',
             (string) ($this->account_details['password'] ?? '')
         );
+        // SECOND-SERVICE-01: the email is taken because this client has a DNS service already.
+        $second = $newId <= 0 && self::isEmailConflict($resp) ? $this->secondAccount($limits) : null;
+        if ($second !== null && $second['id'] <= 0) {
+            return $this->staffFail($second['problem']);
+        }
+        if ($second !== null) {
+            $newId     = $second['id'];
+            $generated = false;
+            $this->tell(true, "PanelDNS: this client has another DNS service here (sub-client #{$second['first']}), so this service got an account of its own"
+                . ' for the same client. It has no password: it opens with the button in the client area.');
+        }
         if ($newId <= 0) {
             // SEC-LINK-01: the email already belongs to a PanelDNS account. Stop and tell the
             // staff. Never look that account up and never store its ID: HostBill does not
@@ -1069,6 +1131,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
     /** STAFF-01: action => [label, what it does]. Move Old Fields is not here: it cannot save. */
     const STAFF_ACTIONS = [
+        'login'   => ['Login as Client', 'Make a link that opens this client\'s DNS control panel.', self::FOR_SERVICE, '', 'out'],
         'resync'  => ['Resync Status', 'Read this account from PanelDNS again.', self::FOR_SERVICE, '', 'sync'],
         'welcome' => ['Resend Welcome Email', 'Send it to this client again.', self::FOR_SERVICE, 'Send the welcome email to this client again?', 'mail'],
         'bulk'    => ['Bulk Sync', 'List the services on this server that have no PanelDNS account.', self::FOR_SERVER, '', 'link'],
@@ -1095,10 +1158,12 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     {
         $this->told    = [];
         $this->expired = [];
+        $this->signIn  = '';
         if ($action === 'welcome') {
             $this->loadClient();
         }
         match ($action) {
+            'login'   => $this->staffLogin(),
             'resync'  => $this->resyncStatus(),
             'welcome' => $this->resendWelcome(),
             'bulk'    => $this->bulkSync(),
@@ -1108,8 +1173,8 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             default   => null,
         };
         // plain() made them HTML; the page escapes text itself.
-        return array_map(static fn (array $m): array =>
-            ['ok' => $m['ok'], 'text' => html_entity_decode($m['text'], ENT_QUOTES | ENT_HTML5, 'UTF-8')], $this->told);
+        return array_map(fn (array $m): array =>
+            ['ok' => $m['ok'], 'text' => html_entity_decode($m['text'], ENT_QUOTES | ENT_HTML5, 'UTF-8'), 'link' => $m['ok'] ? $this->signIn : ''], $this->told);
     }
 
     /**
@@ -1169,7 +1234,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 );
                 if ($newId <= 0) {
                     $byHand[$id] = self::isEmailConflict($resp)
-                        ? 'PanelDNS already has an account with its client\'s email. Check who owns it before you enter its ID'
+                        ? 'PanelDNS already has an account with its client\'s email. If this client has another DNS service here, run Create on it; else check who owns that account before you enter its ID'
                         : 'not created: ' . self::plain((string) $resp['error']);
                     if (in_array((int) $resp['status'], [0, 401, 403, 429], true)) {
                         $stop = 'not tried, because PanelDNS stopped answering';
@@ -1435,6 +1500,11 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $lines[] = "Sub-client #{$d['sub_client_id']} is {$d['pdns_status']} in PanelDNS but {$d['hb_status']} in HostBill. Change whichever is wrong.";
         }
 
+        $usage = $this->reportUsage();
+        if ($usage !== null) {
+            $lines[] = $usage;
+        }
+
         $setup = $this->setupReport();
         return array_merge($lines, $setup['problems'], array_map('ucfirst', $setup['notes']));
     }
@@ -1647,7 +1717,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * ZONE-SERVER-01 (2.6.0): 'live' is false when PanelDNS put it on no DNS server: then
      * nothing answers for it, although its status is "active".
      */
-    private function createZone(string $domain): array
+    private function createZone(string $domain, bool $byCustomer = false): array
     {
         $body   = ['name' => $domain, 'sub_client_id' => $this->subClientId()];
         $server = $this->option('option12');
@@ -1657,7 +1727,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $this->staffLog('the product\'s DNS Server ID is not a number, so PanelDNS\'s default is used');
         }
 
-        $resp = $this->api->post('/api/v1/zones', $body);
+        $resp = $byCustomer ? $this->api->customerWrite('POST', '/api/v1/zones', $body) : $this->api->post('/api/v1/zones', $body);
         $resp['live']            = $resp['ok'] && !self::zoneIsOnNoServer(is_array($resp['data']) ? $resp['data'] : []);
         $resp['record_problems'] = [];
         if ($resp['live'] && (int) ($resp['data']['id'] ?? 0) > 0) {
@@ -1712,14 +1782,14 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 continue;
             }
             $in = ['name' => $parts[0], 'type' => $type, 'content' => $value, 'ttl' => 3600];
-            if (in_array($type, self::PRIORITY_TYPES, true)) {
+            if (in_array($type, PanelDnsTextHb::PRIORITY_TYPES, true)) {
                 [$in['priority'], $in['content']] = (preg_split('/\s+/', $value, 2) ?: []) + ['', ''];
             }
             if (in_array($type, ['CNAME', 'MX', 'NS', 'SRV'], true)) {
                 $in['content'] = (string) preg_replace('/(^|[.\s])@$/', '${1}' . $domain, $in['content']);
             }
             try {
-                $records[] = self::recordPayload($in);
+                $records[] = PanelDnsRecordHb::payload($in);
             } catch (\InvalidArgumentException $e) {
                 $errors[] = 'number ' . ($i + 1) . ': ' . $e->getMessage();
             }
@@ -1730,7 +1800,8 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     /** @return string[] what went wrong; the domain stays either way */
     private function addDefaultRecords(int $zoneId, string $domain): array
     {
-        $parsed   = self::parseDefaultRecords($this->option('option15'), $domain);
+        // Its messages are for staff, also when a customer adds the domain.
+        $parsed   = PanelDnsLangHb::inEnglish(fn (): array => self::parseDefaultRecords($this->option('option15'), $domain));
         $problems = $parsed['errors'];
         foreach ($parsed['records'] as $record) {
             $resp = $this->api->post("/api/v1/zones/{$zoneId}/records", $record);
@@ -1882,13 +1953,14 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     }
 
     /**
-     * LIST-ACCOUNTS-01: every sub-client, as rows for an account list. NOT CONFIRMED: the
-     * format HostBill's Import Accounts expects.
+     * LIST-ACCOUNTS-01: every sub-client, as rows for HostBill's Import Accounts page
+     * (https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/491594/Importing+from+control+panel).
      *
-     * SEC-LINK-01: the rows carry no Sub-client ID, so nothing here links a HostBill service
-     * to an existing sub-client.
+     * NOT CONFIRMED: HostBill does not document the keys of a row. 'email', 'username',
+     * 'domain', 'status' and 'extra_details' are what a public module returns:
+     * https://github.com/xephia-eu/hostbill-wispgg
      *
-     * @return array<int, array{username: string, domain: string, plan: string, status: string}>
+     * @return list<array<string, string|array<string,string>>>
      */
     public function getAccounts(): array
     {
@@ -1904,8 +1976,12 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $accounts = [];
         foreach ($resp['data'] as $sc) {
             $accounts[] = [
+                'email'    => (string) ($sc['email'] ?? ''),
                 'username' => (string) ($sc['email'] ?? ''),
                 'domain'   => (string) ($sc['name'] ?? ''),
+                // IMPORT-ID-01 (2.9.0): so that the new service has its account. Staff choose the
+                // client on the import page; the module itself links nothing (SEC-LINK-01).
+                'extra_details' => [self::FIELD_SUB_CLIENT => (string) ($sc['id'] ?? '')],
                 'plan'     => (string) ($sc['zone_limit'] ?? ''),
                 'status'   => (string) ($sc['status'] ?? 'active'),
             ];
@@ -2021,9 +2097,6 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
     // ── Sign-in to PanelDNS ───────────────────────────────────────────────────
 
-    /** Shown to the customer when there is no sign-in link; the reason goes to the log. */
-    const MSG_NO_LOGIN = 'We could not open the DNS control panel right now. Please try again in a few minutes.';
-
     /**
      * SEC-SSO-01: a fresh one-time sign-in link for this service's own account, or null.
      *
@@ -2063,7 +2136,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     {
         $url = $this->loginUrl();
         if ($url === null) {
-            echo $this->h(self::MSG_NO_LOGIN);
+            echo $this->th('login_failed');
             exit();
         }
         header('Location: ' . $url, true, 302);
@@ -2099,21 +2172,49 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $this->refused      = [];
         $this->refusedShown = false;
 
+        // LANG-01 (2.9.0): only this page. What else runs in this request stays English.
+        PanelDnsLangHb::set($this->clientLanguage());
+        try {
+            return $this->currentPage($get, $post);
+        } finally {
+            PanelDnsLangHb::reset();
+        }
+    }
+
+    /**
+     * LANG-01: the language HostBill has for this client, or ''. `language` of getClientDetails:
+     * https://api2.hostbillapp.com/clients/getClientDetails.html (2025). Asked once a minute.
+     */
+    private function clientLanguage(): string
+    {
+        $kept = &$this->session('language');
+        if (is_array($kept) && (int) ($kept['until'] ?? 0) > time()) {
+            return (string) ($kept['name'] ?? '');
+        }
+        $id     = $this->clientId();
+        $client = $id > 0 && $this->hostbillApi() !== null ? ($this->hostbill('getClientDetails', ['id' => $id])['client'] ?? null) : null;
+        $name   = is_array($client) && (int) ($client['id'] ?? 0) === $id && is_string($client['language'] ?? null) ? $client['language'] : '';
+        $kept   = ['name' => $name, 'until' => time() + 60];
+        return $name;
+    }
+
+    private function currentPage(array $get, array $post): string
+    {
         $this->connectToServer();
         if (!$this->api) {
             $this->staffLog('customer page for service #' . $this->serviceId() . ': ' . ($this->connectProblem ?? 'no connection'));
-            return $this->wrap($this->notice('danger', self::MSG_SERVER_ERROR));
+            return $this->wrap($this->notice('danger', self::t('server_error')));
         }
         if ($this->subClientId() <= 0) {
             if ($this->serviceId() <= 0) {
                 $this->staffLog('customer page: HostBill gave the module no service');
-                return $this->wrap($this->notice('danger', self::MSG_SERVER_ERROR));
+                return $this->wrap($this->notice('danger', self::t('server_error')));
             }
-            return $this->wrap($this->hero('globe', $this->serviceName()) . $this->notice('info', 'Your DNS service is being set up. Please check back shortly, or contact support.'));
+            return $this->wrap($this->hero('globe', $this->serviceName()) . $this->notice('info', self::t('not_ready')));
         }
         // RATE-01: 60 requests a minute per service and session.
         if ($this->rateLimitExceeded()) {
-            return $this->wrap($this->notice('danger', self::MSG_BUSY));
+            return $this->wrap($this->notice('danger', self::t('busy')));
         }
 
         $action = $this->input($post, 'pdns_action');
@@ -2129,6 +2230,12 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             'zone-import'   => $this->renderZoneImport(),
             'zone-export'   => $this->doZoneExport(),
             'sso'           => $this->renderSignIn(),
+            'scan'            => $this->renderScan(),
+            'email'           => $this->renderEmail(),
+            'nameservers'     => $this->renderNameservers(),
+            'history'         => $this->renderHistory(),
+            'redirects'       => $this->renderRedirects(),
+            'redirect-delete' => $this->renderRedirectDelete(),
             default         => $this->renderOverview(),
         });
     }
@@ -2140,7 +2247,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      */
     private function wrap(string $page): string
     {
-        return '<div class="dnsm" id="dns-manager"><style>' . $this->template('dns.css') . '</style>' . $page . '<script>' . $this->template('dns.js') . '</script></div>';
+        return '<div class="dnsm" id="dns-manager" lang="' . $this->h(PanelDnsLangHb::code()) . '"><style>' . $this->template('dns.css') . '</style>' . $page . '<script>' . $this->template('dns.js') . '</script></div>';
     }
 
     /** A file of templates/. Without it the pages still work. */
@@ -2151,6 +2258,31 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $this->staffLog("templates/{$file} is missing or cannot be read, so customer pages do not look right");
         }
         return (string) $text;
+    }
+
+    /** A text for the customer (LANG-01). @param array<string,string|int> $with */
+    private static function t(string $key, array $with = []): string
+    {
+        return PanelDnsLangHb::t($key, $with);
+    }
+
+    /** The same text for in a page: escaped. */
+    private function th(string $key, array $with = []): string
+    {
+        return $this->h(self::t($key, $with));
+    }
+
+    /**
+     * SEC-OWN: the domain a page or a form is about, only when it is this account's. Else null,
+     * and the next page says that it was not found.
+     */
+    private function zoneOf(array $from): ?array
+    {
+        $zone = $this->fetchOwnZone((int) ($this->input($from, 'zone_id') ?: $this->input($from, 'zone')));
+        if ($zone === null) {
+            $this->flash('error', self::t('not_found'));
+        }
+        return $zone;
     }
 
     // Parts of a page. Each returns HTML with its text escaped.
@@ -2179,16 +2311,43 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     private function nav(string $on, bool $can, int $zone = 0): string
     {
         $item = fn (string $page, string $icon, string $label): string => '<li><a'
-            . ($page === $on ? ' aria-current="page"' : '') . ' href="' . $this->h($this->pageUrl($page)) . '">' . self::icon($icon) . $label . '</a></li>';
+            . ($page === $on ? ' aria-current="page"' : '') . ' href="' . $this->h($this->pageUrl($page)) . '">' . self::icon($icon) . $this->th($label) . '</a></li>';
         // A file is imported into a domain, so there must be one.
         $import = $can && (int) ($this->cachedSubClientSummary($this->subClientId())['data']['usage']['zones'] ?? 0) > 0;
-        return '<nav class="dnsm-nav" aria-label="DNS"><ul>' . $item('', 'home', 'Overview') . $item('zones', 'edit', 'Quick edit')
-            . ($import ? $item('zone-import', 'up', 'Import') : '') . ($can && $on !== '' ? '<li class="dnsm-last">' . $this->panelLink($zone) . '</li>' : '') . '</ul></nav>';
+        return '<nav class="dnsm-nav" aria-label="DNS"><ul>' . $item('', 'home', 'nav_overview') . $item('zones', 'edit', 'quick_edit')
+            . ($import ? $item('zone-import', 'up', 'import') : '') . ($can && $on !== '' ? '<li class="dnsm-last">' . $this->panelLink($zone) . '</li>' : '') . '</ul></nav>';
     }
 
     private function panelLink(int $zone = 0): string
     {
-        return $this->link($this->pageUrl('sso', $zone > 0 ? ['zone' => $zone] : []), 'Open DNS control panel', 'btn-primary', '', 'out');
+        return $this->link($this->pageUrl('sso', $zone > 0 ? ['zone' => $zone] : []), self::t('open_portal'), 'btn-primary', '', 'out');
+    }
+
+    /** TABS-01 (2.9.0): the band of one domain, with the pages about it. $on is this page; $more is HTML. */
+    private function zoneHero(array $zone, string $on, string $more = ''): string
+    {
+        $id    = (int) $zone['id'];
+        $name  = $this->h($zone['name'] ?? '');
+        $state = $this->zoneState($zone);
+        // Only what this PanelDNS and the reseller's plan have.
+        $tabs  = ['records' => ['list', 'records'], 'nameservers' => ['server', 'nameservers']]
+            + ($state['live'] && self::takesRecords($zone) ? ['email' => ['mail', 'email_service']] : [])
+            + ($on === 'redirects' || ($state['live'] && $this->hasRedirects($id)) ? ['redirects' => ['redirect', 'redirects']] : [])
+            + ($on === 'history' || $this->hasHistory($id) ? ['history' => ['clock', 'history']] : []);
+        $items = '';
+        foreach ($tabs as $page => [$icon, $label]) {
+            $items .= '<li><a' . ($page === $on ? ' aria-current="page"' : '') . ' href="' . $this->h($this->pageUrl($page, ['zone' => $id])) . '">' . self::icon($icon) . $this->th($label) . '</a></li>';
+        }
+        // On the other pages the heading is what the page is about.
+        $title = $on === 'records' ? "<h2>{$name}</h2>" : "<strong>{$name}</strong>";
+        return '<div class="dnsm-hero dnsm-hero-z"><div class="dnsm-hero-top">' . self::tile('globe') . '<div class="dnsm-hero-text"><div class="dnsm-title">' . $title . $this->pill($state) . '</div></div></div>'
+            . '<nav class="dnsm-tabs" aria-label="' . $name . '"><ul>' . $items . '</ul></nav>' . $more . '</div>';
+    }
+
+    /** What is above every page about one domain, except its records. */
+    private function zoneTop(array $zone, string $on): string
+    {
+        return $this->nav('zones', $this->canChange(), (int) $zone['id']) . $this->flashHtml() . $this->zoneHero($zone, $on);
     }
 
     /** PHONE-FIRST-01 (2.8.0): a notice above the records. On a phone it is one line that opens. */
@@ -2231,6 +2390,15 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             'do-record-update' => fn (): string => $this->doRecordUpdate(),
             'do-record-delete' => fn (): string => $this->doRecordDelete(),
             'do-dnssec-toggle' => fn (): string => $this->doDnssecToggle(),
+            'do-scan'            => fn (): string => $this->doScan(),
+            'do-scan-add'        => fn (): string => $this->doScanAdd(),
+            'do-email'           => fn (): string => $this->doEmail(),
+            'do-ns-check'        => fn (): string => $this->doNameserverCheck(),
+            'do-nameservers'     => fn (): string => $this->doNameservers(),
+            'do-undo'            => fn (): string => $this->doUndo(),
+            'do-redirect-create' => fn (): string => $this->doRedirectSave(true),
+            'do-redirect-update' => fn (): string => $this->doRedirectSave(false),
+            'do-redirect-delete' => fn (): string => $this->doRedirectDelete(),
         ];
         if (!isset($changes[$action])) {
             return $this->renderOverview();
@@ -2238,7 +2406,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         if (!$this->csrfValid()) {
             // FORM-EXPIRED-01: nothing from an unverified request is used, not even its text.
             $this->post = [];
-            $this->flash('error', 'This page had expired, so nothing was changed. Please try again.');
+            $this->flash('error', self::t('form_expired'));
             return $this->renderZonesList();
         }
         $problem = $this->changeProblem();
@@ -2249,8 +2417,6 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return $changes[$action]();
     }
 
-    const MSG_SUSPENDED = 'This service is suspended, so your DNS cannot be changed. Please contact support.';
-
     /**
      * SUSPEND-01 (2.6.0): why this customer may change nothing now, or null. Asks PanelDNS
      * without the cache; no answer means no change.
@@ -2258,7 +2424,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     private function changeProblem(): ?string
     {
         if (!$this->serviceIsActive()) {
-            return self::MSG_SUSPENDED;
+            return self::t('service_suspended');
         }
         $id   = $this->subClientId();
         $resp = $this->api->subClientSummary($id);
@@ -2266,7 +2432,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             return $this->apiError($resp);
         }
         self::$summaryCache[$this->api->identityHash() . ':' . $id] = ['ts' => time(), 'resp' => $resp];
-        return ($resp['data']['sub_client']['status'] ?? '') === 'active' ? null : self::MSG_SUSPENDED;
+        return ($resp['data']['sub_client']['status'] ?? '') === 'active' ? null : self::t('service_suspended');
     }
 
     /** HostBill's own status of the service, when it gave one. */
@@ -2299,17 +2465,17 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return '<div class="alert alert-' . $kind . '" role="' . ($kind === 'danger' ? 'alert' : 'status') . '">' . $this->h($text) . '</div>';
     }
 
-    /** NAME-01 (2.7.1): $about says which row a repeated button belongs to, for screen readers. */
+    /** NAME-01 (2.7.1): $about is what a repeated button is called for screen readers, with its row. */
     private function link(string $url, string $label, string $class, string $about = '', string $icon = '', string $after = ''): string
     {
-        return '<a href="' . $this->h($url) . '" class="btn ' . $class . '"' . ($about !== '' ? ' aria-label="' . $this->h("{$label} {$about}") . '"' : '') . '>'
+        return '<a href="' . $this->h($url) . '" class="btn ' . $class . '"' . ($about !== '' ? ' aria-label="' . $this->h($about) . '"' : '') . '>'
             . ($icon !== '' ? self::icon($icon) : '') . $this->h($label) . ($after !== '' ? self::icon($after) : '') . '</a>';
     }
 
     /** The start of a form: action, token and hidden fields. The action never keeps ?edit=. */
     private function formOpen(string $action, array $hidden = [], string $page = 'zones', string $attributes = ''): string
     {
-        $out = '<form method="POST" action="' . $this->h($this->pageUrl($page, isset($hidden['zone_id']) && $page === 'records' ? ['zone' => $hidden['zone_id']] : [])) . '"'
+        $out = '<form method="POST" action="' . $this->h($this->pageUrl($page, isset($hidden['zone_id']) && $page !== 'zones' ? ['zone' => $hidden['zone_id']] : [])) . '"'
             . ($attributes !== '' ? ' ' . $attributes : '') . '>';
         foreach (['pdns_action' => $action, 'csrf' => $this->csrfToken()] + $hidden as $name => $value) {
             $out .= '<input type="hidden" name="' . $this->h($name) . '" value="' . $this->h($value) . '">';
@@ -2322,18 +2488,18 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $id   = $this->subClientId();
         $resp = $this->cachedSubClientSummary($id);
         $can  = $resp['ok'] && $this->canChange();
-        $top  = $this->nav('', $can) . $this->flashHtml() . $this->hero('globe', $this->serviceName(), '<p>Control where your website and email point.' . ($can ? ' For a small change, use Quick edit.' : '') . '</p>',
-            !$resp['ok'] ? '' : ($can ? $this->panelLink() . $this->link($this->pageUrl('zones'), 'Quick edit', 'btn-default', '', 'edit')
-                : $this->link($this->pageUrl('zones'), 'View domains', 'btn-primary', '', '', 'arrow')));
+        $top  = $this->nav('', $can) . $this->flashHtml() . $this->hero('globe', $this->serviceName(), '<p>' . $this->th('ov_intro') . ($can ? ' ' . $this->th('ov_quick') : '') . '</p>',
+            !$resp['ok'] ? '' : ($can ? $this->panelLink() . $this->link($this->pageUrl('zones'), self::t('quick_edit'), 'btn-default', '', 'edit')
+                : $this->link($this->pageUrl('zones'), self::t('view_domains'), 'btn-primary', '', '', 'arrow')));
         if (!$resp['ok']) {
             return $top . '<div class="alert alert-warning" role="alert"><p>' . $this->h($this->apiError($resp)) . '</p>'
-                . $this->link($this->pageUrl(), 'Try again', 'btn-default btn-sm', '', 'sync') . '</div>';
+                . $this->link($this->pageUrl(), self::t('try_again'), 'btn-default btn-sm', '', 'sync') . '</div>';
         }
         // RECORDS-LIMIT-01 (2.6.0): the record limit is per domain, the count is for all.
         $zones   = (int) ($resp['data']['limits']['zones'] ?? 0);
         $records = (int) ($resp['data']['limits']['records'] ?? 0);
         $used    = (int) ($resp['data']['usage']['zones'] ?? 0);
-        $out     = $top . ($can ? $this->planFullHtml($used, $zones) : $this->notice('danger', self::MSG_SUSPENDED));
+        $out     = $top . ($can ? $this->planFullHtml($used, $zones) : $this->notice('danger', self::t('service_suspended')));
 
         // ADMIN-PAGE-01: the first page (a fixed 50) is enough for a warning.
         $list = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
@@ -2342,11 +2508,11 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $names = $this->cachedNameservers();
         $total = (int) ($resp['data']['usage']['records'] ?? 0);
         return $out . '<div class="dnsm-cols dnsm-top dnsm-section">'
-            . ($names === [] ? '' : '<section class="dnsm-panel" aria-labelledby="dnsm-connect"><div class="dnsm-ph">' . self::tile('server', true) . '<h3 id="dnsm-connect">Connect your domain</h3></div>'
-                . $this->stepsHtml($names) . '<p class="dnsm-help">Does your domain use these nameservers already? Then you are done. If the page of a domain shows other nameservers, use those for that domain.</p></section>')
-            . '<section class="dnsm-panel" aria-labelledby="dnsm-usage"><div class="dnsm-ph">' . self::tile('layers', true) . '<h3 id="dnsm-usage">Domains</h3></div>'
-            . '<p class="dnsm-use"><strong>' . ($zones > 0 ? "{$used} of {$zones} used" : "{$used} in use") . '</strong></p>' . self::meter($used, $zones)
-            . '<p class="dnsm-help">' . $total . ' DNS records in total.' . ($records > 0 ? " Up to {$records} per domain." : '') . '</p></section></div>';
+            . ($names === [] ? '' : '<section class="dnsm-panel" aria-labelledby="dnsm-connect"><div class="dnsm-ph">' . self::tile('server', true) . '<h3 id="dnsm-connect">' . $this->th('ov_connect') . '</h3></div>'
+                . $this->stepsHtml($names) . '<p class="dnsm-help">' . $this->th('steps_done') . ' ' . $this->th('steps_other') . '</p></section>')
+            . '<section class="dnsm-panel" aria-labelledby="dnsm-usage"><div class="dnsm-ph">' . self::tile('layers', true) . '<h3 id="dnsm-usage">' . $this->th('domains') . '</h3></div>'
+            . '<p class="dnsm-use"><strong>' . ($zones > 0 ? $this->th('used_of', ['used' => $used, 'limit' => $zones]) : $this->th('in_use', ['used' => $used])) . '</strong></p>' . self::meter($used, $zones)
+            . '<p class="dnsm-help">' . $this->th('records_total', ['count' => $total]) . ($records > 0 ? ' ' . $this->th('records_per_domain', ['limit' => $records]) : '') . '</p></section></div>';
     }
 
     /**
@@ -2355,10 +2521,10 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      */
     private function stepsHtml(array $names): string
     {
-        return '<ol class="dnsm-steps"><li><div>First add the records that your website and email need. Without them, both stop working after step 2.</div></li>'
-            . '<li><div>At the company where you registered the domain, replace its nameservers with these:<ul class="dnsm-ns dnsm-mono">'
+        return '<ol class="dnsm-steps"><li><div>' . $this->th('step_1') . '</div></li>'
+            . '<li><div>' . $this->th('step_2') . '<ul class="dnsm-ns dnsm-mono">'
             . implode('', array_map(fn ($n) => '<li><span>' . $this->h($n) . '</span></li>', $names)) . '</ul></div></li>'
-            . '<li><div>Wait. It can take up to two days before everyone sees the change.</div></li></ol>';
+            . '<li><div>' . $this->th('step_3') . '</div></li></ol>';
     }
 
     private function zoneProblemsHtml(array $zones): string
@@ -2370,7 +2536,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 $items .= '<li><div class="dnsm-grow"><strong>' . $this->h($zone['name'] ?? '') . '</strong><p class="dnsm-help">' . $this->h($state['help']) . '</p></div>' . $this->pill($state) . '</li>';
             }
         }
-        return $items === '' ? '' : '<section class="dnsm-section" aria-labelledby="dnsm-issues"><div class="dnsm-head"><h3 id="dnsm-issues">These domains need attention</h3></div><ul class="dnsm-list">' . $items . '</ul></section>';
+        return $items === '' ? '' : '<section class="dnsm-section" aria-labelledby="dnsm-issues"><div class="dnsm-head"><h3 id="dnsm-issues">' . $this->th('ov_issues') . '</h3></div><ul class="dnsm-list">' . $items . '</ul></section>';
     }
 
     /**
@@ -2382,16 +2548,15 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     private function zoneState(array $zone): array
     {
         $status = strtolower((string) ($zone['status'] ?? 'active'));
-        if ($status === 'active' && self::zoneIsOnNoServer($zone)) {
-            return ['tone' => 'warn', 'label' => 'Not live yet', 'short' => 'contact support', 'help' => 'It is saved, but does not work yet. Please contact support.', 'live' => false];
-        }
-        return match ($status) {
-            'active'                  => ['tone' => 'ok', 'label' => 'Active', 'short' => '', 'help' => '', 'live' => true],
-            'provisioning', 'pending' => ['tone' => 'warn', 'label' => 'Being set up', 'short' => 'a few minutes', 'help' => 'This normally takes a few minutes. If it has not finished in an hour, contact support.', 'live' => false],
-            'suspended'               => ['tone' => 'warn', 'label' => 'Paused', 'short' => 'contact support', 'help' => 'You cannot change it right now. Contact support to find out why.', 'live' => false],
-            'deleted'                 => ['tone' => 'mute', 'label' => 'Being removed', 'short' => '', 'help' => 'No action is needed.', 'live' => false],
-            default                   => ['tone' => 'bad', 'label' => 'Needs attention', 'short' => 'contact support', 'help' => 'Contact support and give them its name.', 'live' => false],
+        $noServer = $status === 'active' && self::zoneIsOnNoServer($zone);
+        [$tone, $label, $short, $help] = $noServer ? ['warn', 'not_live', 'short_support', 'not_live_help'] : match ($status) {
+            'active'                  => ['ok', 'status_active', '', ''],
+            'provisioning', 'pending' => ['warn', 'status_setup', 'short_minutes', 'status_setup_help'],
+            'suspended'               => ['warn', 'status_paused', 'short_support', 'status_paused_help'],
+            'deleted'                 => ['mute', 'status_removed', '', 'status_removed_help'],
+            default                   => ['bad', 'status_attention', 'short_support', 'status_attention_help'],
         };
+        return ['tone' => $tone, 'label' => self::t($label), 'short' => self::t($short), 'help' => self::t($help), 'live' => $status === 'active' && !$noServer];
     }
 
     /** ZONE-NS-01 (2.6.0): a domain's own nameservers, else the service's. @return string[] */
@@ -2401,12 +2566,14 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return $own !== [] ? $own : $this->cachedNameservers();
     }
 
-    /** The nameservers of one domain, closed; the steps are inside. */
-    private function nameserverHtml(array $names): string
+    /** The nameservers of one domain, closed; the steps are inside. $zoneId 0: nothing can be changed. */
+    private function nameserverHtml(array $names, int $zoneId): string
     {
-        return $names === [] ? '' : '<details class="dnsm-nspanel"><summary>' . self::icon('server') . '<span>Nameservers</span>'
+        return $names === [] ? '' : '<details class="dnsm-nspanel"><summary>' . self::icon('server') . '<span>' . $this->th('nameservers') . '</span>'
             . '<span class="dnsm-mono">' . $this->h(implode(', ', $names)) . '</span>' . self::icon('turn') . '</summary>'
-            . $this->stepsHtml($names) . '<p>Does your domain use these nameservers already? Then you are done.</p></details>';
+            . $this->stepsHtml($names) . ($zoneId <= 0 ? '' : '<div class="dnsm-actions">' . $this->link($this->pageUrl('scan', ['zone' => $zoneId]), self::t('copy_records'), 'btn-default btn-sm', '', 'search')
+                . $this->link($this->pageUrl('nameservers', ['zone' => $zoneId]), self::t('ns_change'), 'btn-default btn-sm', '', 'server') . '</div>')
+            . '<p>' . $this->th('steps_done') . '</p></details>';
     }
 
     /** PLAN-FULL-01 (2.7.1): why no domain can be added, or ''. A limit of 0 is no limit. */
@@ -2415,8 +2582,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         if ($limit <= 0 || $used < $limit) {
             return '';
         }
-        return $this->notice('info', ($limit === 1 ? 'You are using the 1 domain' : "You are using all {$limit} domains")
-            . ' in your plan. To add another, delete one you no longer need, or contact support about a bigger plan.');
+        return $this->notice('info', self::t($limit === 1 ? 'plan_full_one' : 'plan_full', ['limit' => $limit]));
     }
 
     /** The number of domains in this customer's plan; 0 when there is no limit or it is not known. */
@@ -2426,270 +2592,108 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return $resp['ok'] ? (int) ($resp['data']['limits']['zones'] ?? 0) : 0;
     }
 
+    /** SEARCH-01 (2.9.0): fifty domains at a time, which is how PanelDNS pages them; it also does the search. */
     private function renderZonesList(): string
     {
-        $can  = $this->canChange();
-        $top  = $this->nav('zones', $can) . $this->flashHtml();
-        // PAGE-01: zones page at a fixed 50 (per_page is ignored); read every page.
-        $resp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $this->subClientId()]);
+        $can    = $this->canChange();
+        $search = $this->search();
+        $top    = $this->nav('zones', $can) . $this->flashHtml();
+        $resp   = $this->api->get('/api/v1/zones', ['sub_client_id' => $this->subClientId()]
+            + ($search['q'] !== '' ? ['search' => $search['q']] : []) + ($search['page'] > 1 ? ['page' => $search['page']] : []));
         if (!$resp['ok']) {
-            return $top . $this->hero('globe', 'Your domains') . $this->notice('danger', $this->apiError($resp));
+            return $top . $this->hero('globe', self::t('your_domains')) . $this->notice('danger', $this->apiError($resp));
         }
-        $count = count($resp['data']);
+        $zones = array_filter(is_array($resp['data']) ? $resp['data'] : [], 'is_array');
+        $found = (int) ($resp['meta']['total'] ?? count($zones));
+        $used  = (int) ($this->cachedSubClientSummary($this->subClientId())['data']['usage']['zones'] ?? 0);
+        $count = $search['q'] === '' ? $found : max($found, $used);
         $limit = $can ? $this->zoneLimit() : 0; // without an answer, canChange() asked already
         $full  = $can ? $this->planFullHtml($count, $limit) : '';
-        $add   = $this->link($this->pageUrl('zone-create'), 'Add a domain', 'btn-default', '', 'plus');
-        $out   = $top . $this->hero('globe', 'Your domains', $limit > 0 ? '<div class="dnsm-use"><span class="dnsm-help">' . "{$count} of {$limit} used" . '</span>' . self::meter($count, $limit) . '</div>' : '',
-            $can && $full === '' && $count > 0 ? $add : '') . ($can ? $full : $this->notice('danger', self::MSG_SUSPENDED));
-        if ($count === 0) {
-            return $out . '<div class="dnsm-empty">' . self::tile('globe', true) . '<p>You have no domains here yet.' . ($can ? ' Add one to start; you can then add its records.' : '') . '</p>' . ($can ? $add : '') . '</div>';
+        $add   = $this->link($this->pageUrl('zone-create'), self::t('add_domain'), 'btn-default', '', 'plus');
+        $out   = $top . $this->hero('globe', self::t('your_domains'), $limit > 0 ? '<div class="dnsm-use"><span class="dnsm-help">' . $this->th('used_of', ['used' => $count, 'limit' => $limit]) . '</span>' . self::meter($count, $limit) . '</div>' : '',
+            $can && $full === '' && $count > 0 ? $add : '') . ($can ? $full : $this->notice('danger', self::t('service_suspended')));
+        if ($search['q'] !== '' || $count > self::SEARCH_FROM) {
+            $out .= $this->searchHtml('zones', [], 'find_domain', $search);
+        }
+        if ($search['q'] !== '') {
+            $out .= '<p role="status">' . $this->th($found === 1 ? 'one_domain_found' : 'domains_found', ['count' => $found]) . ' <a href="' . $this->h($this->pageUrl('zones')) . '">' . $this->th('show_all') . '</a></p>';
+        }
+        $pager = $this->pagerHtml('domain_pages', $found, self::ZONES_SHOWN, $search['page'], 'zones', ['pdnsq' => $search['q']]);
+        if ($zones === [] && ($search['q'] !== '' || $search['page'] > 1)) {
+            return $out . '<div class="dnsm-empty">' . self::tile('search', true) . '<p>' . $this->th($search['q'] !== '' ? 'search_no_domains' : 'page_no_domains') . '</p></div>' . $pager;
+        }
+        if ($zones === []) {
+            return $out . '<div class="dnsm-empty">' . self::tile('globe', true) . '<p>' . $this->th('no_domains') . ($can ? ' ' . $this->th('no_domains_add') : '') . '</p>' . ($can ? $add : '') . '</div>';
         }
         $rows = '';
-        foreach ($resp['data'] as $zone) {
+        foreach ($zones as $zone) {
             $zoneId = (int) ($zone['id'] ?? 0);
-            $name   = (string) ($zone['name'] ?? '');
+            $about  = ['name' => (string) ($zone['name'] ?? '')];
             $state  = $this->zoneState($zone);
             $edit   = $can && ($zone['status'] ?? '') !== 'suspended';
             $open   = $this->pageUrl('records', ['zone' => $zoneId]);
-            $rows  .= '<tr role="row"><td role="cell" data-label="Domain" data-plain><a class="dnsm-host" href="' . $this->h($open) . '">' . $this->h($name) . '</a></td>'
-                . '<td role="cell" data-label="Status" data-plain>' . $this->pill($state) . ($state['help'] !== '' ? '<div class="dnsm-help">' . $this->h($state['help']) . '</div>' : '') . '</td>'
-                . '<td role="cell" class="dnsm-actions-cell"><div class="dnsm-actions">' . $this->link($open, $edit ? 'Manage' : 'View', 'btn-default btn-sm', $name, '', 'arrow')
-                . $this->link($this->pageUrl('zone-export', ['zone' => $zoneId]), 'Download', 'btn-default btn-sm', $name, 'down')
-                . ($edit ? $this->link($this->pageUrl('zone-delete', ['zone' => $zoneId]), 'Delete', 'btn-sm dnsm-quiet', $name, 'trash') : '') . '</div></td></tr>';
+            $rows  .= '<tr role="row"><td role="cell" data-label="' . $this->th('domain') . '" data-plain><a class="dnsm-host" href="' . $this->h($open) . '">' . $this->h($about['name']) . '</a></td>'
+                . '<td role="cell" data-label="' . $this->th('status') . '" data-plain>' . $this->pill($state) . ($state['help'] !== '' ? '<div class="dnsm-help">' . $this->h($state['help']) . '</div>' : '') . '</td>'
+                . '<td role="cell" class="dnsm-actions-cell"><div class="dnsm-actions">' . $this->link($open, self::t($edit ? 'manage' : 'view'), 'btn-default btn-sm', self::t($edit ? 'manage_name' : 'view_name', $about), '', 'arrow')
+                . $this->link($this->pageUrl('zone-export', ['zone' => $zoneId]), self::t('download'), 'btn-default btn-sm', self::t('download_name', $about), 'down')
+                . ($edit ? $this->link($this->pageUrl('zone-delete', ['zone' => $zoneId]), self::t('delete'), 'btn-sm dnsm-quiet', self::t('delete_name', $about), 'trash') : '') . '</div></td></tr>';
         }
-        return $out . '<table class="table dnsm-rows" role="table" aria-label="Your domains"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Status</th>'
-            . '<th role="columnheader" scope="col" class="dnsm-actions-cell">Actions</th></tr></thead><tbody role="rowgroup">' . $rows . '</tbody></table>';
+        return $out . '<table class="table dnsm-rows" role="table" aria-label="' . $this->th('your_domains') . '"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col">' . $this->th('domain') . '</th><th role="columnheader" scope="col">' . $this->th('status') . '</th>'
+            . '<th role="columnheader" scope="col" class="dnsm-actions-cell">' . $this->th('actions') . '</th></tr></thead><tbody role="rowgroup">' . $rows . '</tbody></table>' . $pager;
     }
 
     /** DELETE-ASK-01 (2.8.0): the page that asks before a domain is deleted. */
     private function renderZoneDelete(): string
     {
-        $zoneId = (int) $this->input($this->get, 'zone');
-        $zone   = $this->fetchOwnZone($zoneId);
+        $zone = $this->zoneOf($this->get);
         if ($zone === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
             return $this->renderZonesList();
         }
         if (!$this->canChange() || ($zone['status'] ?? '') === 'suspended') {
             return $this->renderRecords(); // says why nothing can be changed
         }
-        $name = (string) ($zone['name'] ?? '');
-        return $this->nav('zones', true) . '<div class="dnsm-narrow dnsm-panel"><h2>Delete ' . $this->h($name) . '?</h2>'
-            . $this->notice('danger', "This deletes {$name} and all its DNS records. This cannot be undone.")
-            . '<p>Do you want to keep a copy? <a href="' . $this->h($this->pageUrl('zone-export', ['zone' => $zoneId])) . '">Download the records</a> first.</p>'
-            . $this->formOpen('do-zone-delete', ['zone_id' => $zoneId], 'zones') . $this->deleteOrKeep('Delete domain', $this->pageUrl('zones'));
+        $zoneId = (int) $zone['id'];
+        $about  = ['name' => (string) ($zone['name'] ?? '')];
+        return $this->nav('zones', true) . '<div class="dnsm-narrow dnsm-panel"><h2>' . $this->th('delete_domain_title', $about) . '</h2>'
+            . $this->notice('danger', self::t('delete_domain_warning', $about))
+            . '<p>' . $this->th('delete_domain_download') . ' <a href="' . $this->h($this->pageUrl('zone-export', ['zone' => $zoneId])) . '">' . $this->th('download_current') . '</a>.</p>'
+            . $this->formOpen('do-zone-delete', ['zone_id' => $zoneId], 'zones') . $this->deleteOrKeep(self::t('delete_domain'), $this->pageUrl('zones'));
     }
 
     /** DELETE-ASK-01 (2.8.0): the same for one record. */
     private function renderRecordDelete(): string
     {
-        $zoneId = (int) $this->input($this->get, 'zone');
-        $zone   = $this->fetchOwnZone($zoneId);
+        $zone = $this->zoneOf($this->get);
         if ($zone === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
             return $this->renderZonesList();
         }
-        if (!$this->canChange() || ($zone['status'] ?? '') === 'suspended' || ($zone['kind'] ?? 'primary') === 'secondary') {
+        if (!$this->canChange() || !self::takesRecords($zone)) {
             return $this->renderRecords(); // says why nothing can be changed
         }
-        $id  = (int) $this->input($this->get, 'record');
-        $rec = $this->findRecord($zoneId, $id);
-        if ($rec === null || self::recordLock($rec) !== '') {
-            $this->flash('error', $rec === null ? self::MSG_NOT_FOUND : self::MSG_LOCKED);
+        $zoneId = (int) $zone['id'];
+        $id     = (int) $this->input($this->get, 'record');
+        $rec    = $this->findRecord($zoneId, $id);
+        if ($rec === null || PanelDnsTextHb::recordLock($rec) !== '') {
+            $this->flash('error', self::t($rec === null ? 'not_found' : 'locked'));
             return $this->renderRecords();
         }
-        $type = strtoupper((string) ($rec['type'] ?? ''));
-        return $this->nav('zones', true) . '<div class="dnsm-narrow dnsm-panel"><h2>Delete this ' . $this->h($type) . ' record?</h2>'
-            . '<p>' . $this->h(self::fullName((string) ($rec['name'] ?? ''), (string) ($zone['name'] ?? ''))) . ' has this ' . $this->h($type) . ' record:</p>'
+        $type  = strtoupper((string) ($rec['type'] ?? ''));
+        $about = ['type' => $type, 'host' => self::fullName((string) ($rec['name'] ?? ''), (string) ($zone['name'] ?? ''))];
+        return $this->nav('zones', true) . '<div class="dnsm-narrow dnsm-panel"><h2>' . $this->th('delete_record_title', $about) . '</h2>'
+            . '<p>' . $this->th('delete_record_value', $about) . '</p>'
             . '<div class="dnsm-one">' . $this->typeHtml($type) . '<div class="dnsm-code dnsm-mono">' . $this->h($rec['content'] ?? '') . '</div></div>'
-            . $this->notice('warning', 'This cannot be undone.')
-            . $this->formOpen('do-record-delete', ['zone_id' => $zoneId, 'record_id' => $id], 'records') . $this->deleteOrKeep('Delete record', $this->pageUrl('records', ['zone' => $zoneId]));
+            . $this->notice('warning', self::t('delete_record_warning'))
+            . $this->formOpen('do-record-delete', ['zone_id' => $zoneId, 'record_id' => $id], 'records') . $this->deleteOrKeep(self::t('delete_record_button'), $this->pageUrl('records', ['zone' => $zoneId]));
     }
 
     private function deleteOrKeep(string $delete, string $back): string
     {
-        return '<div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-danger">' . $delete . '</button>' . $this->link($back, 'Keep it', 'btn-default') . '</div></form></div>';
+        return '<div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-danger">' . $this->h($delete) . '</button>' . $this->link($back, self::t('keep'), 'btn-default') . '</div></form></div>';
     }
 
     private function typeHtml(string $type): string
     {
         return '<span class="dnsm-type" data-t="' . $this->h($type) . '">' . $this->h($type) . '</span>';
-    }
-
-    /** The records of one domain, with the forms and DNSSEC. */
-    private function renderRecords(): string
-    {
-        $zoneId = (int) $this->input($this->get, 'zone');
-        $zone   = $this->fetchOwnZone($zoneId);
-        if ($zone === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
-            return $this->renderZonesList();
-        }
-        $state   = $this->zoneState($zone);
-        $active  = $this->canChange();
-        $can     = $active && ($zone['status'] ?? '') !== 'suspended';
-        $canEdit = $can && ($zone['kind'] ?? 'primary') !== 'secondary';
-        $name    = (string) ($zone['name'] ?? '');
-        $top     = $this->nav('zones', $active, $zoneId) . $this->flashHtml();
-        $actions = '<div class="dnsm-actions">' . $this->link($this->pageUrl('zone-export', ['zone' => $zoneId]), 'Download records', 'btn-default btn-sm', 'of ' . $name, 'down')
-            . ($canEdit ? $this->link($this->pageUrl('zone-import', ['zone' => $zoneId]), 'Import', 'btn-default btn-sm', 'into ' . $name, 'up') : '')
-            . ($can ? $this->link($this->pageUrl('zone-delete', ['zone' => $zoneId]), 'Delete domain', 'btn-sm dnsm-quiet', $name, 'trash') : '') . '</div>';
-        // PHONE-FIRST-01 (2.8.0): on a phone these are behind More, beside "Add a record".
-        $out     = '<div class="dnsm-hero dnsm-hero-z"><div class="dnsm-hero-top">' . self::tile('globe') . '<div class="dnsm-hero-text"><div class="dnsm-title"><h2>' . $this->h($name) . '</h2>' . $this->pill($state) . '</div></div></div>'
-            . '<div class="dnsm-desk">' . $actions . '</div></div>';
-        if ($state['help'] !== '') {
-            $out .= $this->lineNotice('warning', $state['label'] . ($state['live'] || $state['tone'] === 'mute' ? '' : ': ' . $state['short']), $state['label'] . '. ' . $state['help']);
-        } elseif (!$can) {
-            $out .= $this->lineNotice('danger', 'Suspended: contact support', self::MSG_SUSPENDED);
-        } elseif (!$canEdit) {
-            $out .= $this->lineNotice('info', 'Copied from another server: view only', 'The records of this domain are copied from another server, so they cannot be changed here.');
-        }
-        $out .= $this->nameserverHtml($this->zoneNameservers($zone));
-
-        // PAGE-01: records honour per_page (1-500); read every page.
-        $records = $this->api->getAllPages("/api/v1/zones/{$zoneId}/records", ['per_page' => 500]);
-        if (!$records['ok']) {
-            return $top . $this->refusedHtml() . $out . $this->notice('danger', $this->apiError($records)) . '<div class="dnsm-phone">' . $actions . '</div>';
-        }
-        // One form above the list: for a new record, or for the one that is being changed.
-        $edit   = null;
-        $editId = (int) $this->input($this->get, 'edit');
-        foreach ($records['data'] as $rec) {
-            if ($canEdit && $editId > 0 && (int) ($rec['id'] ?? 0) === $editId && self::recordLock($rec) === '') {
-                $edit = $rec;
-            }
-        }
-        $typed = $this->typed['record-' . ($edit === null ? 'new' : (int) $edit['id'])] ?? [];
-        $count = count($records['data']);
-        $limit = $active ? (int) ($this->cachedSubClientSummary($this->subClientId())['data']['limits']['records'] ?? 0) : 0;
-        $form  = !$canEdit ? '' : '<details' . ($edit !== null || $typed !== [] || $count === 0 ? ' open' : '') . '><summary>' . self::icon($edit !== null ? 'edit' : 'plus') . '<h3>' . ($edit !== null ? 'Edit this record' : 'Add a record') . '</h3></summary>'
-            . $this->recordFormHtml($zoneId, $edit, $typed) . '</details>';
-        $out .= '<section class="dnsm-add" aria-labelledby="dnsm-records-title"><div class="dnsm-head"><h2 id="dnsm-records-title">Records</h2>'
-            . '<p class="dnsm-help dnsm-num">' . ($limit > 0 ? "{$count} of {$limit} used" : $count) . '</p></div>' . $form
-            . '<details class="dnsm-more dnsm-phone"><summary>More' . self::icon('turn') . '</summary>' . $actions . '</details><div class="dnsm-wide">' . $this->recordsTableHtml($zoneId, $name, $records['data'], $canEdit) . '</div></section>';
-        return $top . $this->refusedHtml() . $out . $this->dnssecHtml($zoneId, $can);
-    }
-
-    /**
-     * FORM-ERROR-01 (2.7.1): what is above the page after a refused record. The form itself has
-     * the reason; when that form is not on the page, the reason is here.
-     */
-    private function refusedHtml(): string
-    {
-        if ($this->refused === []) {
-            return '';
-        }
-        return $this->notice('danger', $this->refusedShown
-            ? 'Nothing was saved yet. The form below says what to correct.'
-            : implode(' ', array_column($this->refused, 'text')));
-    }
-
-    /** The full name of a record: www in example.com is www.example.com. */
-    private static function fullName(string $name, string $zone): string
-    {
-        $name = rtrim($name, '.');
-        if ($name === '' || $name === '@' || $name === $zone) {
-            return $zone;
-        }
-        return str_ends_with($name, '.' . $zone) ? $name : "{$name}.{$zone}";
-    }
-
-    private function recordsTableHtml(int $zoneId, string $zoneName, array $records, bool $canEdit): string
-    {
-        if ($records === []) {
-            return '<div class="dnsm-empty">' . self::tile('list', true) . '<p>This domain has no records yet.' . ($canEdit ? ' Add the ones your website and email need.' : '') . '</p></div>';
-        }
-        $rows = '';
-        foreach ($records as $rec) {
-            $id    = (int) ($rec['id'] ?? 0);
-            $lock  = $canEdit ? self::recordLock($rec) : ''; // RECORD-LOCK-01 (2.6.0): a locked record has no buttons.
-            $type  = strtoupper((string) ($rec['type'] ?? ''));
-            $full  = self::fullName((string) ($rec['name'] ?? ''), $zoneName);
-            $about = "{$type} record of {$full}";
-            $host  = $full === $zoneName ? '<span class="dnsm-host">' . $this->h($zoneName) . '</span>'
-                : '<span class="dnsm-host">' . $this->h(substr($full, 0, -strlen($zoneName) - 1)) . '</span><wbr><span class="dnsm-dim">.' . $this->h($zoneName) . '</span>';
-            $more  = array_filter([(string) ($rec['priority'] ?? '') !== '' ? 'Priority ' . $rec['priority'] : '', !in_array((int) ($rec['ttl'] ?? 0), [0, self::TTL_DEFAULT], true) ? 'TTL ' . (int) $rec['ttl'] . ' seconds' : '']);
-            $rows .= '<tr role="row"><td role="cell" data-label="Type" data-plain class="dnsm-c1">' . $this->typeHtml($type) . '</td>'
-                . '<td role="cell" data-label="Name" data-plain class="dnsm-mono dnsm-c2">' . $host . '</td>'
-                . '<td role="cell" data-label="Value" data-plain' . ($lock !== '' ? ' colspan="2"' : '') . '><div class="dnsm-to">' . self::icon('arrow') . '<div><span class="dnsm-mono">' . $this->h($rec['content'] ?? '') . '</span>'
-                . ($more !== [] ? '<div class="dnsm-help">' . $this->h(implode(', ', $more)) . '</div>' : '')
-                . ($lock !== '' ? '<div class="dnsm-help dnsm-lock">' . self::icon('lock') . '<span>' . $this->h($lock) . '</span></div>' : '') . '</div></div></td>'
-                . (!$canEdit || $lock !== '' ? '' : '<td role="cell" class="dnsm-actions-cell"><div class="dnsm-actions">'
-                    . $this->link($this->pageUrl('records', ['zone' => $zoneId, 'edit' => $id]), 'Edit', 'btn-default btn-sm', $about, 'edit')
-                    . $this->link($this->pageUrl('record-delete', ['zone' => $zoneId, 'record' => $id]), 'Delete', 'btn-sm dnsm-quiet', $about, 'trash') . '</div></td>') . '</tr>';
-        }
-        return '<table class="table dnsm-rec" role="table" aria-labelledby="dnsm-records-title"><thead role="rowgroup"><tr role="row"><th role="columnheader" scope="col" class="dnsm-w-type">Type</th>'
-            . '<th role="columnheader" scope="col" class="dnsm-w-name">Name</th><th role="columnheader" scope="col">Value</th>' . ($canEdit ? '<th role="columnheader" scope="col" class="dnsm-actions-cell">Actions</th>' : '') . '</tr></thead>'
-            . '<tbody role="rowgroup">' . $rows . '</tbody></table>';
-    }
-
-    /**
-     * The form for a new record ($rec null) or an existing one. FORM-KEEP-01: $typed is what
-     * the customer entered when it was refused, and wins over the stored values.
-     */
-    private function recordFormHtml(int $zoneId, ?array $rec, array $typed): string
-    {
-        $key     = $rec === null ? 'new' : (string) (int) ($rec['id'] ?? 0);
-        $error   = $this->refused['record-' . $key] ?? null;
-        $value   = fn (string $name, $default): string => (string) ($typed[$name] ?? $rec[$name] ?? $default);
-        $stored  = strtoupper((string) ($rec['type'] ?? ''));
-        $current = strtoupper($value('type', 'A'));
-        $known   = $rec === null || isset(self::RECORD_TYPES[$stored]);
-        $current = isset(self::RECORD_TYPES[$current]) ? $current : 'A';
-
-        // FORM-ERROR-01 (2.7.1): the field that is wrong says so and gets the cursor, so a phone
-        // scrolls to it.
-        $state = function (string $name, string $hint = '') use ($error, $key): string {
-            $wrong = $error !== null && $error['field'] === $name;
-            $ids   = trim(($wrong ? "pdns-error-{$key} " : '') . $hint);
-            return ($wrong ? ' aria-invalid="true" autofocus' : '') . ($ids !== '' ? ' aria-describedby="' . $ids . '"' : '');
-        };
-        $field = fn (string $label, string $html, string $help = '', string $class = ''): string =>
-            '<div' . ($class !== '' ? ' class="' . $class . '"' : '') . '><label>' . $this->h($label) . $html . '</label>' . $help . '</div>';
-        $text  = fn (string $name, $default, string $more, string $hint = ''): string =>
-            '<input name="' . $name . '" value="' . $this->h($value($name, $default)) . '" class="form-control" autocomplete="off" ' . $more . $state($name, $hint) . '>';
-
-        if (!$known) {
-            // RECORD-LOCK-01: the form does not know this type, so it cannot be changed.
-            $type = '<input type="text" value="' . $this->h($stored) . '" class="form-control" disabled>';
-        } else {
-            // RECORD-HELP-01 (2.7.1): each type says what it is for, the usual ones first.
-            $type = '<select name="type" class="form-control"' . $state('type') . '>';
-            foreach (['Most used' => true, 'Advanced' => false] as $group => $common) {
-                $type .= '<optgroup label="' . $group . '">';
-                foreach (self::RECORD_TYPES as $name => $example) {
-                    if (in_array($name, self::COMMON_TYPES, true) === $common) {
-                        $type .= '<option value="' . $name . '" data-example="' . $this->h($example) . '"' . (in_array($name, self::PRIORITY_TYPES, true) ? ' data-priority="1"' : '')
-                            . ($name === $current ? ' selected' : '') . '>' . $this->h($name . ': ' . self::RECORD_USES[$name]) . '</option>';
-                    }
-                }
-                $type .= '</optgroup>';
-            }
-            $type .= '</select>';
-        }
-        $hint = $known ? '<p class="dnsm-help">Example: <span class="dnsm-mono" id="pdns-hint-' . $key . '">' . $this->h(self::RECORD_TYPES[$current]) . '</span></p>' : '';
-        $ttl  = $value('ttl', self::TTL_DEFAULT);
-
-        return $this->formOpen(
-            $rec === null ? 'do-record-create' : 'do-record-update',
-            ['zone_id' => $zoneId] + ($rec === null ? [] : ['record_id' => (int) ($rec['id'] ?? 0)]),
-            'records',
-            'id="pdns-record-' . $key . '"'
-        )
-            . ($error !== null ? '<div class="alert alert-danger" role="alert" id="pdns-error-' . $key . '">' . $this->h($error['text']) . '</div>' : '')
-            . '<div class="dnsm-fields">'
-            . $field('Type', $type)
-            . $field('Name', $text('name', '@', 'type="text" maxlength="253" required autocapitalize="none" spellcheck="false"', "pdns-at-{$key}"), '<p class="dnsm-help" id="pdns-at-' . $key . '">@ is the domain itself</p>')
-            . $field('Value', $text('content', '', 'type="text" maxlength="4096" required autocapitalize="none" spellcheck="false"', $known ? "pdns-hint-{$key}" : ''), $hint)
-            . $field('Priority', $text('priority', '', 'type="number" min="0" max="65535"', "pdns-prio-{$key}"), '<p class="dnsm-help" id="pdns-prio-' . $key . '">Only for MX and SRV</p>', 'pdns-priority')
-            . '</div>'
-            // Opens by itself when the browser refuses the number in it.
-            . '<details' . ($ttl !== (string) self::TTL_DEFAULT ? ' open' : '') . '><summary>' . self::icon('turn') . 'How long others remember it (TTL)</summary><div class="dnsm-narrow">'
-            . $field('TTL in seconds. 3600 (one hour) is right for most records.', $text('ttl', self::TTL_DEFAULT, 'type="number" min="60" max="86400" oninvalid="this.closest(\'details\').open=true"'))
-            . '</div></details><div class="dnsm-actions dnsm-submit">'
-            . '<button type="submit" class="btn btn-primary">' . ($rec === null ? 'Add record' : 'Save record') . '</button>'
-            . ($rec === null ? '' : $this->link($this->pageUrl('records', ['zone' => $zoneId]), 'Cancel', 'btn-default'))
-            . '</div></form>' . $this->sawRefusal($error !== null);
     }
 
     /** Remembers that a form on this page shows its own error. */
@@ -2709,29 +2713,26 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $on      = !empty($resp['data']['enabled']);
         $pending = $on && !empty($resp['data']['disable_pending']);
         $out     = '<section class="dnsm-section dnsm-panel" aria-labelledby="dnsm-dnssec-title"><div class="dnsm-ph">' . self::tile('shield', true) . '<h3 id="dnsm-dnssec-title">DNSSEC</h3>'
-            . $this->pill($pending ? ['tone' => 'warn', 'label' => 'Switching off'] : ($on ? ['tone' => 'ok', 'label' => 'On'] : ['tone' => 'mute', 'label' => 'Off'])) . '</div>';
+            . $this->pill($pending ? ['tone' => 'warn', 'label' => self::t('dnssec_switching')] : ($on ? ['tone' => 'ok', 'label' => self::t('on')] : ['tone' => 'mute', 'label' => self::t('off')])) . '</div>';
         if ($pending) {
-            return $out . $this->notice('info', self::MSG_DNSSEC_PENDING) . '</section>';
+            return $out . $this->notice('info', self::t('dnssec_waiting')) . '</section>';
         }
         $ds = array_filter(is_array($resp['data']['ds_records'] ?? null) ? $resp['data']['ds_records'] : [], 'is_string');
         if ($on && $ds !== []) {
-            $out .= '<p>Your domain registrar needs this DS record:</p>' . implode('', array_map(fn ($line) => '<div class="dnsm-code dnsm-mono">' . $this->h($line) . '</div>', $ds));
+            $out .= '<p>' . $this->th('dnssec_give_ds') . '</p>' . implode('', array_map(fn ($line) => '<div class="dnsm-code dnsm-mono">' . $this->h($line) . '</div>', $ds));
         }
         $form = $this->formOpen('do-dnssec-toggle', ['zone_id' => $zoneId, 'enable' => $on ? '0' : '1'], 'records');
         if ($can && $on) {
             // DNSSEC-OFF-01 (2.6.0): with the DS record still at the registrar, a domain without
             // DNSSEC stops working for many visitors.
-            $out .= '<details' . (isset($this->typed['dnssec-off']) ? ' open' : '') . '><summary>' . self::icon('turn') . 'Switch DNSSEC off</summary><p><strong>Before you switch it off:</strong> remove the DS record at your registrar and wait two days. Otherwise your domain can stop working.</p>' . $form
-                . '<label class="dnsm-check"><input type="checkbox" name="ds_removed" value="1" required><span>I removed the DS record at my registrar.</span></label><div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-danger">Switch DNSSEC off</button></div></form></details>';
+            $out .= '<details' . (isset($this->typed['dnssec-off']) ? ' open' : '') . '><summary>' . self::icon('turn') . $this->th('dnssec_off') . '</summary><p><strong>' . $this->th('dnssec_first') . '</strong> ' . $this->th('dnssec_first_do') . '</p>' . $form
+                . '<label class="dnsm-check"><input type="checkbox" name="ds_removed" value="1" required><span>' . $this->th('dnssec_ds_gone') . '</span></label><div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-danger">' . $this->th('dnssec_off') . '</button></div></form></details>';
         } elseif ($can) {
-            $out .= '<p>It protects visitors against forged DNS answers. Your domain works without it.</p>'
-                . '<p><strong>Switching it on takes two steps:</strong> after you click, this page shows a DS record. Give that to the company where you registered the domain. Until then, nothing changes for visitors.</p>'
-                . $form . '<button type="submit" class="btn btn-default">Switch DNSSEC on</button></form>';
+            $out .= '<p>' . $this->th('dnssec_about') . '</p><p><strong>' . $this->th('dnssec_steps') . '</strong> ' . $this->th('dnssec_steps_do') . '</p>'
+                . $form . '<button type="submit" class="btn btn-default">' . $this->th('dnssec_on') . '</button></form>';
         }
         return $out . '</section>';
     }
-
-    const MSG_DNSSEC_PENDING = 'Waiting for your registrar. DNSSEC switches off by itself once the DS record is gone there. This can take a day or two.';
 
     /** PICK-DOMAIN-01 (2.6.0): add one of the client's own domains, or type one if allowed. */
     private function renderZoneCreate(): string
@@ -2739,9 +2740,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $can    = $this->canChange();
         $typed  = $this->typed['zone'] ?? [];
         $top    = $this->nav('zones', $can) . $this->flashHtml();
-        $title  = 'Add a domain';
+        $title  = self::t('add_domain');
         if (!$can) {
-            return $top . $this->hero('globe', $title) . $this->notice('danger', self::MSG_SUSPENDED);
+            return $top . $this->hero('globe', $title) . $this->notice('danger', self::t('service_suspended'));
         }
         $limits = $this->cachedSubClientSummary($this->subClientId());
         $full   = $this->planFullHtml((int) ($limits['data']['usage']['zones'] ?? 0), $this->zoneLimit());
@@ -2754,21 +2755,21 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $zones  = $all === [] ? [] : $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $this->subClientId()])['data'];
         $own    = array_values(array_diff($all, array_map('strtolower', array_filter(array_column($zones, 'name'), 'is_string'))));
         if (!$any && $own === []) {
-            return $top . $this->hero('globe', $title) . $this->notice('info', $all === [] ? self::MSG_NO_DOMAINS : 'All your active domains are here already.');
+            return $top . $this->hero('globe', $title) . $this->notice('info', self::t($all === [] ? 'no_own_domain' : 'all_here'));
         }
-        $out    = $top . $this->hero('globe', $title, $own !== [] ? '<p>Choose one of your domains.</p>' : '');
+        $out    = $top . $this->hero('globe', $title, $own !== [] ? '<p>' . $this->th('choose_domain') . '</p>' : '');
         if ($own !== []) {
             $out .= '<ul class="dnsm-list">';
             foreach ($own as $domain) {
                 $out .= '<li><span class="dnsm-grow dnsm-host">' . $this->h($domain) . '</span>' . $this->formOpen('do-zone-create', ['domain' => $domain], 'zones')
-                    . '<button type="submit" class="btn btn-default btn-sm" aria-label="' . $this->h("Add {$domain}") . '">' . self::icon('plus') . 'Add</button></form></li>';
+                    . '<button type="submit" class="btn btn-default btn-sm" aria-label="' . $this->th('add_name', ['name' => $domain]) . '">' . self::icon('plus') . $this->th('add') . '</button></form></li>';
             }
             $out .= '</ul>';
         }
         if ($any) {
             $out .= '<section class="dnsm-narrow dnsm-panel">' . $this->formOpen('do-zone-create', [], 'zones')
-                . '<div class="form-group"><label for="pdns-name">' . ($own === [] ? 'Domain' : 'Another domain') . '</label><input id="pdns-name" type="text" name="name" value="' . $this->h($typed['name'] ?? '') . '" class="form-control" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="pdns-name-help"' . (($typed['name'] ?? '') !== '' ? ' aria-invalid="true"' : '') . '>'
-                . '<p class="dnsm-help" id="pdns-name-help">Example: <span class="dnsm-mono">example.com</span></p></div><div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-primary">Add domain</button></div></form></section>';
+                . '<div class="form-group"><label for="pdns-name">' . $this->th($own === [] ? 'domain' : 'or_enter') . '</label><input id="pdns-name" type="text" name="name" value="' . $this->h($typed['name'] ?? '') . '" class="form-control" autocomplete="off" autocapitalize="none" spellcheck="false" required aria-describedby="pdns-name-help"' . (($typed['name'] ?? '') !== '' ? ' aria-invalid="true"' : '') . '>'
+                . '<p class="dnsm-help" id="pdns-name-help">' . $this->th('example') . ' <span class="dnsm-mono">example.com</span></p></div><div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-primary">' . $this->th('add_domain_button') . '</button></div></form></section>';
         }
         return $out;
     }
@@ -2776,9 +2777,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     private function renderZoneImport(): string
     {
         $can = $this->canChange();
-        $out = $this->nav('zone-import', $can) . $this->flashHtml() . $this->hero('up', 'Import a zone file');
+        $out = $this->nav('zone-import', $can) . $this->flashHtml() . $this->hero('up', self::t('import_title'));
         if (!$can) {
-            return $out . $this->notice('danger', self::MSG_SUSPENDED);
+            return $out . $this->notice('danger', self::t('service_suspended'));
         }
         // PAGE-01: every page, so a domain after the 50th can be picked.
         $resp = $this->api->getAllPages('/api/v1/zones', ['sub_client_id' => $this->subClientId()]);
@@ -2786,39 +2787,37 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             return $out . $this->notice('danger', $this->apiError($resp));
         }
         if ($resp['data'] === []) {
-            return $out . $this->notice('info', 'You have no domains here yet. Add one first.');
+            return $out . $this->notice('info', self::t('import_no_domains'));
         }
         // IMPORT-LIST-01 (2.8.1): only domains whose records can be changed here.
-        $zones = array_filter($resp['data'], self::takesImport(...));
+        $zones = array_filter($resp['data'], self::takesRecords(...));
         if ($zones === []) {
-            return $out . $this->notice('info', 'None of your domains can take a file right now. ' . self::MSG_NO_IMPORT);
+            return $out . $this->notice('info', self::t('import_none') . ' ' . self::t('import_not_listed'));
         }
         $typed   = $this->typed['import'] ?? [];
         $chosen  = (string) ($typed['zone_id'] ?? $this->input($this->get, 'zone'));
-        $copy    = 'choose Download next to the domain in <a href="' . $this->h($this->pageUrl('zones')) . '">your domains</a>.';
+        $copy    = $this->th('import_copy') . ' <a href="' . $this->h($this->pageUrl('zones')) . '">' . $this->th('your_domains') . '</a>';
         $hidden  = count($zones) < count($resp['data']);
-        $options = '<option value="">Choose a domain</option>';
+        $options = '<option value="">' . $this->th('choose_a_domain') . '</option>';
         foreach ($zones as $zone) {
             $id       = (string) ($zone['id'] ?? '');
             $options .= '<option value="' . $this->h($id) . '"' . ($id === $chosen ? ' selected' : '') . '>' . $this->h($zone['name'] ?? '') . '</option>';
-            $copy     = $id === $chosen ? '<a href="' . $this->h($this->pageUrl('zone-export', ['zone' => $id])) . '">Download the records of ' . $this->h($zone['name'] ?? '') . '</a>.' : $copy;
+            $copy     = $id === $chosen ? $this->th('import_copy_one') . ' <a href="' . $this->h($this->pageUrl('zone-export', ['zone' => $id])) . '">' . $this->th('download_of', ['name' => (string) ($zone['name'] ?? '')]) . '</a>' : $copy;
         }
+        $max = ['max' => PanelDnsLangHb::number(self::IMPORT_MAX_CHARS)];
         return $out . $this->formOpen('do-zone-import', [], 'zones')
             // IMPORT-CONFIRM-01 (2.7.1): PanelDNS replaces the records the domain has.
-            . '<div class="alert alert-warning"><p><strong>An import replaces the records the domain has now.</strong></p><p>Records that are not in the file can be lost, and your website or email with them. Save a copy first: ' . $copy . '</p></div>'
-            . '<div class="form-group dnsm-narrow"><label for="pdns-zone">Domain</label><select id="pdns-zone" name="zone_id" class="form-control" required' . ($hidden ? ' aria-describedby="pdns-zone-help"' : '') . '>' . $options . '</select>'
-            . ($hidden ? '<p class="dnsm-help" id="pdns-zone-help">' . self::MSG_NO_IMPORT . '</p>' : '') . '</div>'
-            . '<div class="form-group"><label for="pdns-bind">Zone file (BIND format)</label><textarea id="pdns-bind" name="bind" class="form-control dnsm-mono" rows="10" maxlength="' . self::IMPORT_MAX_CHARS . '" required autocapitalize="none" spellcheck="false" aria-describedby="pdns-bind-help">'
-            . $this->h($typed['bind'] ?? '') . '</textarea><p class="dnsm-help" id="pdns-bind-help">Up to 51,200 characters.</p></div>'
-            . '<label class="dnsm-check"><input type="checkbox" name="replace_ok" value="1" required><span>The file has every record I want to keep.</span></label>'
-            . '<div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-primary">Import</button></div></form>';
+            . '<div class="alert alert-warning"><p><strong>' . $this->th('import_replaces') . '</strong></p><p>' . $this->th('import_about') . ' ' . $copy . '</p></div>'
+            . '<div class="form-group dnsm-narrow"><label for="pdns-zone">' . $this->th('domain') . '</label><select id="pdns-zone" name="zone_id" class="form-control" required' . ($hidden ? ' aria-describedby="pdns-zone-help"' : '') . '>' . $options . '</select>'
+            . ($hidden ? '<p class="dnsm-help" id="pdns-zone-help">' . $this->th('import_not_listed') . '</p>' : '') . '</div>'
+            . '<div class="form-group"><label for="pdns-bind">' . $this->th('file_text') . '</label><textarea id="pdns-bind" name="bind" class="form-control dnsm-mono" rows="10" maxlength="' . self::IMPORT_MAX_CHARS . '" required autocapitalize="none" spellcheck="false" aria-describedby="pdns-bind-help">'
+            . $this->h($typed['bind'] ?? '') . '</textarea><p class="dnsm-help" id="pdns-bind-help">' . $this->th('file_help', $max) . '</p></div>'
+            . '<label class="dnsm-check"><input type="checkbox" name="replace_ok" value="1" required><span>' . $this->th('import_confirm') . '</span></label>'
+            . '<div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-primary">' . $this->th('import') . '</button></div></form>';
     }
 
-    /** IMPORT-LIST-01: which domains the import page leaves out. */
-    const MSG_NO_IMPORT = 'Paused domains, and domains whose records are copied from another server, are not listed.';
-
-    /** IMPORT-LIST-01: PanelDNS refuses a file for a paused domain and for a copied one. */
-    private static function takesImport(array $zone): bool
+    /** IMPORT-LIST-01: PanelDNS refuses changes and files for a paused domain and for a copied one. */
+    private static function takesRecords(array $zone): bool
     {
         return ($zone['status'] ?? '') !== 'suspended' && ($zone['kind'] ?? 'primary') !== 'secondary';
     }
@@ -2827,35 +2826,27 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     private function renderSignIn(): string
     {
         if (!$this->canChange()) {
-            $this->flash('error', self::MSG_NO_LOGIN);
+            $this->flash('error', self::t('login_failed'));
             return $this->renderOverview();
         }
         $zone = (int) $this->input($this->get, 'zone');
         $url  = $this->loginUrl($zone, $reason);
         if ($url === null && $reason === 'zone_not_of_sub_client') {
             // Deleted or moved since the page was made, or never this customer's.
-            $this->flash('error', self::MSG_NOT_FOUND);
+            $this->flash('error', self::t('not_found'));
             return $this->renderZonesList();
         }
         if ($url === null) {
             // PANEL-FIRST-01 (2.8.0): the way on is Quick edit. That page checks whose domain it is.
-            return $this->nav('zones', false) . '<div class="alert alert-danger" role="alert" tabindex="-1" data-dnsm-message><p>' . $this->h(self::MSG_NO_LOGIN) . '</p><p>You can also make your change here, with Quick edit.</p><div class="dnsm-actions">'
-                . $this->link($zone > 0 ? $this->pageUrl('records', ['zone' => $zone]) : $this->pageUrl('zones'), 'Quick edit', 'btn-default', '', 'edit')
-                . $this->link($this->pageUrl('sso', $zone > 0 ? ['zone' => $zone] : []), 'Try again', 'btn-default', '', 'sync') . '</div></div>';
+            return $this->nav('zones', false) . '<div class="alert alert-danger" role="alert" tabindex="-1" data-dnsm-message><p>' . $this->th('login_failed') . '</p><p>' . $this->th('login_failed_edit') . '</p><div class="dnsm-actions">'
+                . $this->link($zone > 0 ? $this->pageUrl('records', ['zone' => $zone]) : $this->pageUrl('zones'), self::t('quick_edit'), 'btn-default', '', 'edit')
+                . $this->link($this->pageUrl('sso', $zone > 0 ? ['zone' => $zone] : []), self::t('try_again'), 'btn-default', '', 'sync') . '</div></div>';
         }
-        return '<h2>Opening your DNS control panel</h2><p role="status">You are signed in automatically.</p>'
-            . '<p>' . $this->link($url, 'Continue', 'btn-primary') . '</p><script>window.location.href=' . self::jsString($url) . ';</script>';
+        return '<h2>' . $this->th('sso_title') . '</h2><p role="status">' . $this->th('sso_text') . '</p>'
+            . '<p>' . $this->link($url, self::t('continue'), 'btn-primary') . '</p><script>window.location.href=' . self::jsString($url) . ';</script>';
     }
 
     // ── Changes ───────────────────────────────────────────────────────────────
-
-    const MSG_NOT_FOUND = 'We could not find that. It may have been deleted already.';
-
-    /** ZONE-OWN-03: what a customer sees when a domain name is taken. */
-    const MSG_UNAVAILABLE = 'This domain name is unavailable.';
-
-    /** DOMAIN-OWN-01: when no domain can be offered. */
-    const MSG_NO_DOMAINS = 'You have no active domain to add. Register or transfer a domain with us first, or contact support.';
 
     /** After an accepted change: a new token (FIX-M5), and no edit form or typed text left. */
     private function changed(string $kind, string $message): void
@@ -2868,34 +2859,6 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $this->flash($kind, $message);
     }
 
-    const RECORD_FIELDS = ['name', 'type', 'content', 'ttl', 'priority'];
-
-    /** FORM-ERROR-01 (2.7.1): a mistake in one field of a record form. */
-    private static function wrong(string $field, string $why): \InvalidArgumentException
-    {
-        return new \InvalidArgumentException($why, 1 + (int) array_search($field, self::RECORD_FIELDS, true));
-    }
-
-    /** Keep why a record form ('new' or the record's ID) was refused, for the form to show. */
-    private function refuseRecord(string $form, string $why, string $field = ''): void
-    {
-        $this->refused['record-' . $form] = ['field' => $field, 'text' => $why];
-    }
-
-    /** The field PanelDNS names in a validation error, or ''. */
-    private static function refusedField(array $resp): string
-    {
-        $named = is_array($resp['errors'] ?? null) ? array_keys($resp['errors']) : [];
-        return (string) (array_values(array_intersect(self::RECORD_FIELDS, $named))[0] ?? '');
-    }
-
-    /** APPROVAL-01 (2.6.0): PanelDNS answers 202 when a person has to approve the change. */
-    private function recordChanged(array $resp, string $done): void
-    {
-        (int) $resp['status'] === 202
-            ? $this->changed('warning', 'Your change was sent for approval. It goes live once it is approved.')
-            : $this->changed('success', $done);
-    }
 
     private function doZoneCreate(): string
     {
@@ -2909,11 +2872,11 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
         $entered = $chosen !== '' ? $chosen : $typed;
         if ($entered === '') {
-            return $refuse('Choose or enter a domain.');
+            return $refuse(self::t('enter_domain'));
         }
         $name = self::cleanDomain($entered);
         if ($name === null) {
-            return $refuse('That is not a valid domain name. Enter it like example.com.');
+            return $refuse(self::t('not_a_domain'));
         }
         // DOMAIN-OWN-01: whatever the form offered, the name is checked again here.
         if (!$this->optionOn('option14')) {
@@ -2922,28 +2885,32 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 $this->staffLog('a customer of service #' . $this->serviceId() . ' could not add a domain: the client\'s domains cannot be read, and the product does not allow others');
             }
             if (!in_array($name, $own ?? [], true)) {
-                return $refuse('You can only add a domain that is active in your account.');
+                return $refuse(self::t('not_owned'));
             }
         }
 
-        $resp = $this->createZone($name);
+        $resp = $this->createZone($name, true);
         if (!$resp['ok']) {
             return $refuse($this->zoneCreateError($resp, $name));
         }
         if (!$resp['live']) {
             // ZONE-SERVER-01: never say it works when nothing answers for it.
-            $this->changed('warning', "{$name} was saved, but is not live yet. Please contact support.");
-        } elseif ($resp['record_problems'] !== []) {
-            $this->changed('warning', "{$name} was added, but not all of its standard records were. Please check its records.");
-        } else {
-            $this->changed('success', "{$name} was added.");
+            $this->changed('warning', self::t('domain_saved', ['name' => $name]));
+            return $this->renderZonesList();
         }
-        return $this->renderZonesList();
+        // SCAN-01 (2.9.0): the next step is to copy the records it has now.
+        $resp['record_problems'] !== [] ? $this->changed('warning', self::t('domain_added_partly', ['name' => $name])) : $this->changed('success', self::t('domain_added', ['name' => $name]));
+        $id = (int) ($resp['data']['id'] ?? 0);
+        if ($id <= 0) {
+            return $this->renderZonesList();
+        }
+        $this->get = ['zone' => (string) $id];
+        return $this->renderScan();
     }
 
     /**
      * ZONE-OWN-03: a 409 (which can be another customer's domain) or a 422 about the name
-     * being taken shows only MSG_UNAVAILABLE, so the customer learns nothing about who holds
+     * being taken shows only 'unavailable', so the customer learns nothing about who holds
      * it. The detail goes to the log.
      */
     private function zoneCreateError(array $resp, string $name): string
@@ -2951,7 +2918,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $status = (int) ($resp['status'] ?? 0);
         if ($status === 409 || ($status === 422 && self::isNameConflict($resp))) {
             $this->staffLog("{$name} refused for service #" . $this->serviceId() . " (HTTP {$status}): " . ($resp['error'] ?? ''));
-            return self::MSG_UNAVAILABLE;
+            return self::t('unavailable');
         }
         return $this->apiError($resp);
     }
@@ -2986,29 +2953,29 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         // SEC-H9: ownership before anything is done with the text.
         $zone = $this->fetchOwnZone($zoneId);
         if ($zone === null) {
-            return $refuse($zoneId > 0 ? self::MSG_NOT_FOUND : 'Choose a domain.');
+            return $refuse(self::t($zoneId > 0 ? 'not_found' : 'choose_first'));
         }
-        if (!self::takesImport($zone)) {
+        if (!self::takesRecords($zone)) {
             $this->typed['import'] = ['bind' => $text];
-            return $refuse('A file cannot be imported into this domain right now, because it is paused or copied from another server. Nothing was imported.');
+            return $refuse(self::t('import_not_here'));
         }
         if ($text === '') {
-            return $refuse('Paste the text of your zone file.');
+            return $refuse(self::t('import_empty'));
         }
         // IMPORT-API-01: PanelDNS accepts at most IMPORT_MAX_CHARS characters.
         if (mb_strlen($text, 'UTF-8') > self::IMPORT_MAX_CHARS) {
-            return $refuse('That zone file is too long. It can have up to 51,200 characters.');
+            return $refuse(self::t('import_too_large', ['max' => PanelDnsLangHb::number(self::IMPORT_MAX_CHARS)]));
         }
         $this->typed['import'] = ['bind' => $text];
         if ($this->input($this->post, 'replace_ok') !== '1') {
-            return $refuse('Tick the box to confirm that the file has every record you want to keep. Nothing was imported.');
+            return $refuse(self::t('import_tick'));
         }
 
-        $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['zone_file' => $text]);
+        $resp = $this->api->customerWrite('POST', "/api/v1/zones/{$zoneId}/import", ['zone_file' => $text]);
         if (!$resp['ok']) {
             return $refuse($this->apiError($resp));
         }
-        $this->changed('success', 'The zone file was imported.');
+        $this->changed('success', self::t('import_done'));
         $this->get['zone'] = (string) $zoneId;
         return $this->renderRecords();
     }
@@ -3017,126 +2984,47 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     {
         $zoneId = (int) $this->input($this->post, 'zone_id');
         if ($this->fetchOwnZone($zoneId) === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
+            $this->flash('error', self::t('not_found'));
             return $this->renderZonesList();
         }
-        $resp = $this->api->delete("/api/v1/zones/{$zoneId}");
+        $resp = $this->api->customerWrite('DELETE', "/api/v1/zones/{$zoneId}");
         if (!$resp['ok']) {
             $this->flash('error', $this->apiError($resp));
         } elseif ($resp['warning'] !== null) {
             // DELETE-WARN-01: deleted, but its DNS server refused; PanelDNS tries again nightly.
             $this->staffLog("domain #{$zoneId} deleted with a warning: " . $resp['warning']);
-            $this->changed('warning', 'The domain was deleted, but it can take up to a day until it stops answering.');
+            $this->changed('warning', self::t('domain_removed_later'));
         } else {
-            $this->changed('success', 'The domain was deleted.');
+            $this->changed('success', self::t('domain_removed'));
         }
         return $this->renderZonesList();
-    }
-
-    private function doRecordCreate(): string
-    {
-        $zoneId = (int) $this->input($this->post, 'zone_id');
-        if ($this->fetchOwnZone($zoneId) === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
-            return $this->renderZonesList();
-        }
-        $this->get = ['zone' => (string) $zoneId];
-        $typed     = $this->typedRecord();
-        $this->typed['record-new'] = $typed;
-        try {
-            $resp = $this->api->post("/api/v1/zones/{$zoneId}/records", self::recordPayload($typed));
-            $resp['ok'] ? $this->recordChanged($resp, 'The record was added.') : $this->refuseRecord('new', $this->apiError($resp), self::refusedField($resp));
-        } catch (\InvalidArgumentException $e) {
-            $this->refuseRecord('new', $e->getMessage(), self::RECORD_FIELDS[$e->getCode() - 1] ?? '');
-        }
-        return $this->renderRecords();
-    }
-
-    private function doRecordUpdate(): string
-    {
-        [$zoneId, $rec] = $this->ownRecord();
-        if ($rec === null) {
-            return $this->renderZonesList();
-        }
-        $id        = (int) $rec['id'];
-        $typed     = $this->typedRecord();
-        $this->get = ['zone' => (string) $zoneId, 'edit' => (string) $id];
-        $this->typed['record-' . $id] = $typed;
-        try {
-            if (self::recordLock($rec) !== '') {
-                throw new \InvalidArgumentException(self::MSG_LOCKED);
-            }
-            $resp = $this->api->patch("/api/v1/zones/{$zoneId}/records/{$id}", self::recordPayload($typed, (string) ($rec['type'] ?? '')));
-            $resp['ok'] ? $this->recordChanged($resp, 'The record was saved.') : $this->refuseRecord((string) $id, $this->apiError($resp), self::refusedField($resp));
-        } catch (\InvalidArgumentException $e) {
-            $this->refuseRecord((string) $id, $e->getMessage(), self::RECORD_FIELDS[$e->getCode() - 1] ?? '');
-        }
-        return $this->renderRecords();
-    }
-
-    private function doRecordDelete(): string
-    {
-        [$zoneId, $rec] = $this->ownRecord();
-        if ($rec === null) {
-            return $this->renderZonesList();
-        }
-        $this->get = ['zone' => (string) $zoneId];
-        if (self::recordLock($rec) !== '') {
-            $this->flash('error', self::MSG_LOCKED);
-            return $this->renderRecords();
-        }
-        $resp = $this->api->delete("/api/v1/zones/{$zoneId}/records/" . (int) $rec['id']);
-        $resp['ok'] ? $this->recordChanged($resp, 'The record was deleted.') : $this->flash('error', $this->apiError($resp));
-        return $this->renderRecords();
-    }
-
-    /**
-     * FIX-H3: the submitted record, only when its domain is this account's and PanelDNS finds
-     * it in that domain. @return array{0:int, 1:?array}
-     */
-    private function ownRecord(): array
-    {
-        $zoneId = (int) $this->input($this->post, 'zone_id');
-        $id     = (int) $this->input($this->post, 'record_id');
-        $rec    = $this->fetchOwnZone($zoneId) !== null ? $this->findRecord($zoneId, $id) : null;
-        if ($rec === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
-        }
-        return [$zoneId, $rec];
-    }
-
-    /** One record of a domain whose ownership was checked before, or null. */
-    private function findRecord(int $zoneId, int $id): ?array
-    {
-        $resp = $id > 0 ? $this->api->get("/api/v1/zones/{$zoneId}/records/{$id}") : ['ok' => false];
-        return $resp['ok'] && is_array($resp['data']) && (int) ($resp['data']['id'] ?? 0) === $id ? $resp['data'] : null;
     }
 
     private function doDnssecToggle(): string
     {
         $zoneId = (int) $this->input($this->post, 'zone_id');
         if ($this->fetchOwnZone($zoneId) === null) {
-            $this->flash('error', self::MSG_NOT_FOUND);
+            $this->flash('error', self::t('not_found'));
             return $this->renderZonesList();
         }
         $this->get = ['zone' => (string) $zoneId];
         $enable    = $this->input($this->post, 'enable') === '1';
         if (!$enable && $this->input($this->post, 'ds_removed') !== '1') {
-            $this->flash('error', 'Remove the DS record at your registrar first, then tick the box to confirm. DNSSEC is still on.');
+            $this->flash('error', self::t('dnssec_ds_first'));
             $this->typed['dnssec-off'] = []; // the box is behind a summary: open it
             return $this->renderRecords();
         }
 
-        $resp = $this->api->post("/api/v1/zones/{$zoneId}/dnssec", ['enable' => $enable]);
+        $resp = $this->api->customerWrite('POST', "/api/v1/zones/{$zoneId}/dnssec", ['enable' => $enable]);
         if (!$resp['ok']) {
             $this->flash('error', $this->apiError($resp));
         } elseif ($enable) {
-            $this->changed('success', 'DNSSEC is on. To finish, give the DS record below to your registrar.');
+            $this->changed('success', self::t('dnssec_now_on'));
         } elseif (!empty($resp['data']['disable_pending']) || !empty($resp['data']['enabled'])) {
             // DNSSEC-OFF-01: it stays signed until the registrar has dropped the DS record.
-            $this->changed('warning', self::MSG_DNSSEC_PENDING);
+            $this->changed('warning', self::t('dnssec_waiting'));
         } else {
-            $this->changed('success', 'DNSSEC is off.');
+            $this->changed('success', self::t('dnssec_now_off'));
         }
         return $this->renderRecords();
     }
@@ -3146,7 +3034,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     {
         $file = $this->zoneFile((int) $this->input($this->get, 'zone'));
         if ($file === null) {
-            $this->flash('error', 'This domain cannot be exported right now. Please try again, or contact support.');
+            $this->flash('error', self::t('download_failed'));
             return $this->renderZonesList();
         }
         return $this->sendFile($file['name'], $file['text']);
@@ -3183,198 +3071,20 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         exit;
     }
 
-    // ── Records ───────────────────────────────────────────────────────────────
-
-    const TTL_DEFAULT = 3600;
-
-    /** Record types a customer can add => an example value. */
-    const RECORD_TYPES = [
-        'A'     => '203.0.113.10',
-        'AAAA'  => '2001:db8::10',
-        'CNAME' => 'shop.example.com',
-        'MX'    => 'mail.example.com',
-        'TXT'   => 'v=spf1 include:example.com ~all',
-        'NS'    => 'ns1.example.com',
-        'SRV'   => '5 5060 sip.example.com (weight, port, server)',
-        'CAA'   => '0 issue "letsencrypt.org"',
-        'PTR'   => 'host.example.com',
-        'TLSA'  => '3 1 1 followed by the certificate hash',
-        'SSHFP' => '4 2 followed by the key hash',
-        'HTTPS' => '1 . alpn="h2,h3"',
-        'NAPTR' => '100 10 "u" "E2U+sip" "!^.*$!sip:info@example.com!" .',
-    ];
-
-    /** RECORD-HELP-01 (2.7.1): what each type is for. */
-    const RECORD_USES = [
-        'A'     => 'website address (IPv4)',
-        'AAAA'  => 'website address (IPv6)',
-        'CNAME' => 'points to another name',
-        'MX'    => 'mail server',
-        'TXT'   => 'verification, email security',
-        'NS'    => 'nameserver of a subdomain',
-        'SRV'   => 'where a service runs',
-        'CAA'   => 'who may issue certificates',
-        'PTR'   => 'name of an IP address',
-        'TLSA'  => 'certificate check',
-        'SSHFP' => 'SSH key check',
-        'HTTPS' => 'HTTPS settings',
-        'NAPTR' => 'phone and SIP rules',
-    ];
-    const COMMON_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT'];
-
-    /** The types with a separate priority. */
-    const PRIORITY_TYPES = ['MX', 'SRV'];
-
-    const MSG_LOCKED = 'This record is locked and cannot be changed here. Contact support if you need it changed.';
-
-    /** RECORD-LOCK-01 (2.6.0): why a record cannot be changed here, or ''. */
-    private static function recordLock(array $rec): string
-    {
-        if (!empty($rec['read_only'])) {
-            return 'Managed for you. Contact support to change it.';
-        }
-        if (!empty($rec['is_protected'])) {
-            return strtoupper((string) ($rec['type'] ?? '')) === 'NS'
-                ? 'Locked: your domain needs this record to work.'
-                : 'Locked. Contact support to change it.';
-        }
-        return '';
-    }
-
-    /** What the customer entered in a record form. @return array<string,string> */
-    private function typedRecord(): array
-    {
-        $typed = [];
-        foreach (['name', 'type', 'content', 'ttl', 'priority'] as $key) {
-            if (is_scalar($this->post[$key] ?? null)) {
-                $typed[$key] = mb_substr($this->input($this->post, $key), 0, 5000, 'UTF-8');
-            }
-        }
-        return $typed;
-    }
-
-    /**
-     * RECORD-FORM-01: what to send to PanelDNS for a record someone entered. SEC-M02: only
-     * listed types, and the value is checked by type so a mistake is explained; PanelDNS
-     * checks everything again.
-     *
-     * @param array   $in         untrusted: name, type, content, ttl, priority
-     * @param ?string $storedType the type of the record that is edited, null for a new one
-     * @throws \InvalidArgumentException with a message for the customer
-     */
-    private static function recordPayload(array $in, ?string $storedType = null): array
-    {
-        $text   = static fn (string $key): string => is_scalar($in[$key] ?? null) ? trim((string) $in[$key]) : '';
-        $type   = strtoupper($text('type'));
-        // RECORD-LOCK-01: a type the form does not know stays as it is: it is not sent, and
-        // PATCH keeps what is not sent.
-        $keep = $storedType !== null && !isset(self::RECORD_TYPES[strtoupper($storedType)]);
-        if (!$keep && !isset(self::RECORD_TYPES[$type])) {
-            throw self::wrong('type', 'Choose a record type from the list.');
-        }
-
-        $name = $text('name') !== '' ? $text('name') : '@';
-        if (strlen($name) > 253 || preg_match('/[\x00-\x20\x7F]/', $name)) {
-            throw self::wrong('name', 'That name is too long or has characters a name cannot have.');
-        }
-        $content = $text('content');
-        if ($content === '') {
-            throw self::wrong('content', 'Enter a value.');
-        }
-        if (strlen($content) > 4096 || preg_match('/[\x00-\x1F\x7F]/', $content)) {
-            throw self::wrong('content', 'That value is too long, or has line breaks in it.');
-        }
-        if (!$keep && ($problem = self::valueProblem($type, $content)) !== null) {
-            throw self::wrong('content', $problem);
-        }
-
-        $ttl     = $text('ttl') !== '' ? (int) $text('ttl') : self::TTL_DEFAULT;
-        $payload = ['name' => $name, 'type' => $type, 'content' => $content, 'ttl' => min(86400, max(60, $ttl))];
-        if ($keep) {
-            unset($payload['type']);
-        } elseif (in_array($type, self::PRIORITY_TYPES, true)) {
-            if (!ctype_digit($text('priority')) || (int) $text('priority') > 65535) {
-                throw self::wrong('priority', "{$type} records need a priority: a number from 0 to 65535, for example 10.");
-            }
-            $payload['priority'] = (int) $text('priority');
-        } elseif ($storedType !== null) {
-            // PRIORITY-CLEAR-01 (2.6.0): PATCH keeps what is not sent, so an MX record changed
-            // to another type kept its priority.
-            $payload['priority'] = null;
-        }
-        return $payload;
-    }
-
-    /** What is wrong with a value of this type, for the customer; null when it looks right. */
-    private static function valueProblem(string $type, string $content): ?string
-    {
-        $isIp = filter_var($content, FILTER_VALIDATE_IP) !== false;
-        $host = !$isIp && strlen($content) <= 254 && !str_contains($content, '..')
-            && preg_match('/^[A-Za-z0-9_]([A-Za-z0-9._-]*[A-Za-z0-9_])?\.?$/D', $content) === 1;
-        $ok = match ($type) {
-            'A'     => filter_var($content, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false,
-            'AAAA'  => filter_var($content, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false,
-            'CNAME', 'NS', 'PTR', 'MX' => $host,
-            'SRV'   => preg_match('/^\d{1,5}\s+\d{1,5}\s+(\.|[A-Za-z0-9._-]+)$/D', $content) === 1,
-            'CAA'   => preg_match('/^\d{1,3}\s+[A-Za-z0-9]+\s+"[^"]*"$/D', $content) === 1,
-            'TLSA'  => preg_match('/^[0-3]\s+[01]\s+[0-2]\s+[0-9A-Fa-f]{4,}$/D', $content) === 1,
-            'SSHFP' => preg_match('/^[1-46]\s+[12]\s+[0-9A-Fa-f]{40,128}$/D', $content) === 1,
-            default => true,
-        };
-        if ($ok) {
-            return null;
-        }
-        return match ($type) {
-            'A'     => 'Enter an IPv4 address, like 203.0.113.10.',
-            'AAAA'  => 'Enter an IPv6 address, like 2001:db8::10.',
-            'CNAME', 'NS', 'PTR', 'MX' => 'Enter a full name, like host.example.com, without http:// and without spaces.',
-            default => "That is not a complete {$type} value. Example: " . self::RECORD_TYPES[$type],
-        };
-    }
-
     // ── What a customer reads ─────────────────────────────────────────────────
-
-    const MSG_SERVER_ERROR = 'The DNS server could not complete this request. Please try again later.';
-    const MSG_REFUSED      = 'We could not make this change. Check what you entered, or contact support.';
-    const MSG_BUSY         = 'That was a lot of requests in a short time. Please wait a minute and try again.';
-
-    /** Words that belong to PanelDNS or the reseller, never to a customer. */
-    const JARGON = '/panel\s*dns|sub-?client|organi[sz]ation|\borg\b|scope|token|\bapi\b|provider|platform|reseller|tenant|bearer|unauthenticated|unauthorized|quota|\bHTTP\b/i';
-
-    /** A known PanelDNS message => what the customer reads. $1 is taken from the match. */
-    const MESSAGES = [
-        '/sub-client zone limit reached\s*\(\d+\/(\d+)\)/i' => 'You have used all $1 domains in your plan.',
-        '/sub-client zone limit/i'                          => 'You have used all the domains in your plan.',
-        '/zone limit reached/i'                             => 'We cannot add another domain right now. Please contact support.',
-        '/record limit.*?\((\d+) records/i'                 => 'A domain can have up to $1 records in your plan. Delete some you no longer need first.',
-        '/record limit/i'                                   => 'This domain has reached the number of records in your plan. Delete some you no longer need first.',
-        "/record type '([A-Z0-9]{1,12})' is not allowed/i"  => '$1 records are not available for this domain.',
-        '/has ALIAS records/i'                              => 'This domain has ALIAS records, which do not work with DNSSEC. Replace them with A or AAAA records first.',
-        '/protected|read-?only/i'                           => self::MSG_LOCKED,
-        '/suspended|frozen|freeze/i'                        => 'DNS changes are paused for this domain right now. Please contact support.',
-        '/need approval/i'                                  => 'Changes to your DNS need approval, so a file cannot be imported. Add the records one at a time instead.',
-        '/similar name is being created/i'                  => 'A similar name is being added right now. Please try again in a moment.',
-        '/is not permitted|public suffix|reverse zones|shared .*nameservers|classless reverse/i'
-                                                            => 'This name cannot be added here. Contact support if you need it.',
-        '/dnssec is not available/i'                        => 'DNSSEC is not available for this domain.',
-        '/no provider|provider not found/i'                 => 'This domain is saved but not live yet, so this cannot be done. Please contact support.',
-        '/contains no records/i'                            => 'That file has no records to import.',
-        '/MX records require a priority/i'                  => 'MX records need a priority, for example 10.',
-        '/server not found/i'                               => 'We cannot add this domain right now. Please contact support.',
-    ];
 
     private function apiError(array $resp): string
     {
-        return self::clientError($resp, self::MSG_REFUSED, 'service#' . $this->serviceId());
+        return self::clientError($resp, self::t('refused'), 'service#' . $this->serviceId());
     }
 
     /**
      * ERR-LEAK-01 / BRAND-01: the text a CUSTOMER may see for a failed PanelDNS call. The
      * original always goes to the log.
      *
-     * No answer or a 5xx (which can name hosts and paths): MSG_SERVER_ERROR. A known message:
+     * No answer or a 5xx (which can name hosts and paths): the general text. A known message:
      * the customer's words for it. An unknown one is shown only when it is about what was
-     * typed: no 401 or 403, and no word from JARGON.
+     * typed (no 401 or 403, and no word from JARGON) and the customer reads English.
      *
      * @internal public for the stub test.
      */
@@ -3386,23 +3096,23 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             . mb_substr((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $detail), 0, 1000, 'UTF-8'));
 
         if ($status === 0 || $status >= 500) {
-            return self::MSG_SERVER_ERROR;
+            return self::t('server_error');
         }
         if ($status === 429) {
-            return self::MSG_BUSY;
+            return self::t(($resp['reason'] ?? null) === 'approval_queue_full' ? 'approval_full' : 'busy');
         }
         if (($resp['reason'] ?? null) === 'duplicate_record') {
-            return 'This domain already has that record.';
+            return self::t('api_duplicate');
         }
-        foreach (self::MESSAGES as $pattern => $text) {
+        foreach (PanelDnsTextHb::MESSAGES as $pattern => $key) {
             if (preg_match($pattern, $detail, $m) === 1) {
-                return str_replace('$1', $m[1] ?? '', $text);
+                return self::t($key, ['max' => $m[1] ?? '']);
             }
         }
         if ($status === 404) {
-            return self::MSG_NOT_FOUND;
+            return self::t('not_found');
         }
-        if (trim($detail) === '' || $status === 401 || $status === 403 || preg_match(self::JARGON, $detail) === 1) {
+        if (trim($detail) === '' || $status === 401 || $status === 403 || !PanelDnsLangHb::isEnglish() || preg_match(PanelDnsTextHb::JARGON, $detail) === 1) {
             return $fallback;
         }
         return mb_substr((string) preg_replace(
@@ -3499,7 +3209,12 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
     private function optionOn(string $key): bool
     {
-        return in_array(strtolower($this->option($key)), ['1', 'on', 'yes', 'true'], true);
+        return self::isOn($this->option($key));
+    }
+
+    private static function isOn(string $value): bool
+    {
+        return in_array(strtolower($value), ['1', 'on', 'yes', 'true'], true);
     }
 
     private function detail(string $key): string
@@ -3745,7 +3460,8 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $parts = explode('?', $this->uri, 2);
         $query = [];
         parse_str(explode('#', $parts[1] ?? '', 2)[0], $query);
-        unset($query['pdns'], $query['edit'], $query['zone'], $query['record']);
+        unset($query['pdns'], $query['edit'], $query['zone'], $query['record'],
+            $query['redirect'], $query['pdnsq'], $query['pdnst'], $query['pdnsp'], $query['pdnsmail'], $query['pdnsmx']);
         if ($page !== '') {
             $query['pdns'] = $page;
         }

@@ -421,7 +421,7 @@ check('opening the service changes nothing', $w->changes() === []);
 
 $page  = $visit($m, 7);
 $token = $_SESSION['paneldns_staff'][7];
-check('the actions page has the four actions and the token', substr_count($page, '<form method="post"') === 4 && has($page, 'value="resync"', 'value="welcome"', 'value="bulk"', 'value="grace"', $token, 'action=edit&amp;id=7'));
+check('the actions page has the five actions and the token', substr_count($page, '<form method="post"') === 5 && has($page, 'value="login"', 'value="resync"', 'value="welcome"', 'value="bulk"', 'value="grace"', $token, 'action=edit&amp;id=7'));
 $say = static fn (string $action, array $more = []): array => $more + ['paneldns_action' => $action, 'paneldns_token' => $token];
 
 check('Resync Status shows the answer', has($visit($m, 7, $say('resync')), 'sub-client #42 is active, with 1 domains'));

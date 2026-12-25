@@ -57,7 +57,7 @@ class paneldns_controller extends HBController
             $said  = [];
             $found = [];
             if ($token === null) {
-                $said[]  = ['ok' => false, 'text' => 'Open the service in HostBill first, then use the link in its PanelDNS panel.'];
+                $said[]  = ['ok' => false, 'text' => 'Open the service in HostBill first, then use the link in its PanelDNS panel.', 'link' => ''];
                 $service = null;
             } else {
                 $service = $this->pdnsService($id);
@@ -92,13 +92,13 @@ class paneldns_controller extends HBController
         }
     }
 
-    /** @return list<array{ok:bool, text:string}> */
+    /** @return list<array{ok:bool, text:string, link:string}> */
     private function pdnsAct(object $service, string $token): array
     {
         $sent   = $_POST['paneldns_token'] ?? null;
         $action = $_POST['paneldns_action'] ?? null;
         if (!is_string($sent) || !hash_equals($token, $sent)) {
-            return [['ok' => false, 'text' => 'This page had expired, so nothing was done. Please try again.']];
+            return [['ok' => false, 'text' => 'This page had expired, so nothing was done. Please try again.', 'link' => '']];
         }
         // GRACE-LIST-01: the services in the list that staff confirmed.
         $ids = $_POST['paneldns_services'] ?? '';

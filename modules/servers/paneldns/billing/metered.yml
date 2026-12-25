@@ -1,0 +1,12 @@
+---
+variables:
+  dns_domains:
+    name: DNS domains
+    scheme: tiered
+    unit_name: domains
+    description: Domains in the DNS service today
+  dns_records:
+    name: DNS records
+    scheme: tiered
+    unit_name: records
+    description: DNS records in the DNS service today

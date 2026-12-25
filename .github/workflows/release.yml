@@ -63,6 +63,7 @@ jobs:
           #   includes/modules/Hosting/paneldns/shared/PanelDnsApi.php
           #   includes/modules/Hosting/paneldns/shared/LicenceCheck.php
           #   includes/modules/Hosting/paneldns/{admin,cron,templates,widgets}/ (from 2.7.0)
+          #   includes/modules/Hosting/paneldns/{billing,lang,lib}/ (from 2.9.0)
           STAGING="$(mktemp -d)/paneldns-hostbill"
           MODDIR="${STAGING}/includes/modules/Hosting/paneldns"
           mkdir -p "${MODDIR}/shared"
@@ -72,7 +73,7 @@ jobs:
           cp shared/PanelDnsApi.php    "${MODDIR}/shared/PanelDnsApi.php"
           cp shared/LicenceCheck.php  "${MODDIR}/shared/LicenceCheck.php"
           # An older tag does not have these; tests/zip-test.php checks that this one does.
-          for dir in admin cron templates widgets; do
+          for dir in admin billing cron lang lib templates widgets; do
             if [ -d "modules/servers/paneldns/${dir}" ]; then
               cp -r "modules/servers/paneldns/${dir}" "${MODDIR}/${dir}"
             fi

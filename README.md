@@ -31,7 +31,14 @@ describe, and is tested without a HostBill.
 | Saving another service's own fields (Bulk Sync, Move Old Fields) | **No** | No public source |
 | A login button outside the DNS manager | **No** | No public source for its name |
 | Buttons next to Create and Suspend | **No** | No public source; the staff panel has them instead |
-| Usage figures in HostBill | **No** | No public source |
+| Changing the nameservers of a domain | Yes, off by default | [domainEdit](https://api2.hostbillapp.com/domains/domainEdit.html), [getDomainDetails](https://api2.hostbillapp.com/domains/getDomainDetails.html); how a refusal by the registrar is reported is not public |
+| Billing by usage | Yes, off by default | [meteredAddUsageBulk](https://api2.hostbillapp.com/invoices/meteredAddUsageBulk.html), [Metered Billing](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/6160386/Metered+Billing); the file `billing/metered.yml` from the [older guide](https://web.archive.org/web/20120611053045/http://dev.hostbillapp.com:80/dev-kit/provisioning-modules/metered-billing/) (2012) |
+| The client's language | Yes | [getClientDetails](https://api2.hostbillapp.com/clients/getClientDetails.html) |
+| Call log | Yes, off by default | [Older guide](https://web.archive.org/web/20120927153324/http://dev.hostbillapp.com:80/additional-resources/errorevents-logging-in-hostbill/) (2012) |
+| Synchronize | Yes | [Older guide](https://web.archive.org/web/20130424011528/http://dev.hostbillapp.com/dev-kit/provisioning-modules/account-synchronization/) (2013) |
+| Importing accounts | Partly | The names of the columns come from a [public module](https://github.com/xephia-eu/hostbill-wispgg), not from HostBill |
+| Rights of a client's extra contacts | Partly | HostBill has [rights per service and function](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/1212784/Client+Contacts); how a module learns who is looking is not public |
+| HostBill's own DNS Services, "Manage DNS" on the domain page | **No** | No public source |
 
 If your HostBill does not offer one of the connected parts, the rest keeps working. **Test
 Connection** and the staff panel say what is missing.
@@ -63,10 +70,34 @@ daily task can delete accounts.
     with **Auto-Delete Zone on Domain Expiry** on.
 11. Change a client's name. Does it change in PanelDNS?
 12. Order with a choice of domains or records. Is the limit right in PanelDNS?
+13. Add a domain that is in use elsewhere. Does the lookup find its records? This needs a server that
+    may ask DNS. Try the search, Email service, Web redirects and Change history pages too, also on a phone.
+14. Switch on **Customers Can Change Nameservers of Domains Registered Here** and change those of a test
+    domain. Did the registrar get the change? Try one that the registrar refuses: what does the page say?
+15. Give a client a language other than English in HostBill. Are the pages in that language?
+16. Make an extra contact without rights to the service. Can the contact open the DNS manager or
+    change anything? Do the same with rights to the service but not to **DNS Manager**, and to domains.
+17. Use **Login as Client**. Does the link open that client's panel? It must not be in any HostBill log.
+18. Switch on **Log Every PanelDNS Call**. Are the calls in the log of the service, without a token?
+19. Order a second DNS service for the same client. Does Create work, and does each service show its
+    own domains only?
+20. Set up "Billing by usage" on a test product. Do both variables appear? After **two** daily tasks,
+    is the amount that of one day, not of both added up?
+21. Press **Synchronize** on a service, then suspend its account in PanelDNS and press it again. Does
+    HostBill show the difference?
+22. Import an account. Is **PanelDNS Sub-client ID** filled in, and is it with the right client?
 
-To look up in HostBill's developer guide: how a module saves the fields of another service, the
-name of the method for a login button, how to add buttons next to Create, how to report usage,
-and what a module needs to appear in HostBill's own DNS tools.
+To look up in HostBill's developer guide:
+
+- how a module saves the fields of another service;
+- the name of the method for a login button, and how to add buttons next to Create;
+- how a module becomes a choice under **DNS Services**: the class it extends, its methods, and whether
+  `getDNSZones` and `addDNSZone` then use it;
+- how a module adds a link or page to a domain in the client area. Without code, HostBill can show
+  a [Direct Link](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/352845825);
+- how a module learns that the visitor is an extra contact, and which rights that contact has;
+- what `domainEdit` answers when the registrar refuses the nameservers;
+- the keys of a row in `getAccounts()`, and how `metered.yml` looks today.
 
 ## Requirements
 
@@ -97,8 +128,8 @@ offers the **billing** preset, use it. Otherwise choose:
 1. Download the ZIP from the
    [Releases page](https://github.com/hostingsimple/paneldns-hostbill/releases).
 2. Copy its `includes/` folder into your HostBill folder, so that
-   `includes/modules/Hosting/paneldns/class.paneldns.php` exists, with the folders `admin`, `cron`,
-   `shared`, `templates` and `widgets` next to it.
+   `includes/modules/Hosting/paneldns/class.paneldns.php` exists, with the folders `admin`, `billing`,
+   `cron`, `lang`, `lib`, `shared`, `templates` and `widgets` next to it.
 3. In HostBill, go to **Settings → Apps → Add New App**, choose **PanelDNS** and fill in:
 
    | Field | What to enter |
@@ -150,6 +181,9 @@ works, but a customer who opens the DNS control panel may see that address.
 | Allow Domains Not in the Client's Account | See "Domains" | Off |
 | Records for New Domains | See below | |
 | Welcome Email Subject, Welcome Email Text | Empty = the standard text. `\|` starts a new line | |
+| Customers Can Change Nameservers of Domains Registered Here | See "Nameservers" | Off |
+| Report Usage for Metered Billing | See "Billing by usage" | Off |
+| Log Every PanelDNS Call | Writes each call to HostBill's log of the service, without tokens, passwords or sign-in links. For finding a problem; switch it off afterwards | Off |
 
 **Records for New Domains** is a list of `name type value`, separated by `|`:
 
@@ -174,6 +208,21 @@ limit. Fields a customer can type or slide in are ignored on purpose.
 
 Place a test order and check the limit in PanelDNS before you sell it.
 
+### Billing by usage
+
+The daily task can report how many domains and records each service has, for HostBill's
+[Metered Billing](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/6160386/Metered+Billing).
+
+1. Set the product to metered billing. It offers **DNS domains** (`dns_domains`) and **DNS records**
+   (`dns_records`). Set your prices.
+2. **Switch on "Don't accumulate" for both.** The module reports the total of that day, every day.
+   Without this, HostBill adds the days up, and a customer with 5 domains pays for 150 after a month.
+3. Switch on **Report Usage for Metered Billing** on the product.
+4. Check an invoice of a test service before you sell it.
+
+A number that could not be read is not reported, and never as 0. Two services that use the same account
+are left out. With more than 150 services on a server, each day does the next part.
+
 ## Domains
 
 A customer may add only domains that are active in their own HostBill account. The same rule holds
@@ -188,6 +237,17 @@ client's active DNS service, if **Auto-Create Zone on Domain Order** is on. When
 was deleted, the module removes it if **Auto-Delete Zone on Domain Expiry** is on and it is no
 longer an active domain of the client. If HostBill no longer knows whose a deleted domain was, the
 module leaves it; delete it in PanelDNS.
+
+### Nameservers
+
+A domain works here only when its nameservers point here. The domain's page says how, and can check it.
+
+With **Customers Can Change Nameservers of Domains Registered Here** on, a customer can change them with one
+button, for a domain that is active in their own HostBill account. HostBill then asks the registrar.
+The page says "done" only when HostBill shows the new nameservers.
+
+Keep this off if your clients have extra contacts who may not change domains: the module cannot see
+who is looking.
 
 When a client's name changes, the new name goes to PanelDNS. The email never does, because it is
 the login.
@@ -232,6 +292,18 @@ who owns an email address.
 To link an existing account, first make sure the customer owns it. A matching email is not proof.
 Then enter its ID in **PanelDNS Sub-client ID**.
 
+### Two DNS services for one client
+
+A client can have more than one DNS service on the same server. The first account has the client's email.
+The next service gets an account of its own, with its own domains and limits and without a password: the
+customer opens it from HostBill. Its name ends with the number of the service. This needs PanelDNS
+3.245.0 or later; on an older one Create says that the email is already in use.
+
+### Importing accounts
+
+HostBill can import the accounts that are in PanelDNS already. **Check the client of each one before you
+import it.** HostBill may match them by email, and a matching email is not proof.
+
 ## Staff actions
 
 Open a service in HostBill. The **PanelDNS** panel below the account details shows the account's
@@ -239,6 +311,7 @@ status, domains and records. **PanelDNS actions** opens a page with:
 
 | Action | What it does |
 |---|---|
+| Login as Client | Gives a link that signs you in to the DNS control panel as this client. It works once, for a minute. What you change there is changed for the client |
 | Resend Welcome Email | Sends it again and says when it could not |
 | Resync Status | Shows the account's status and counts |
 | Bulk Sync | Lists the active and suspended services without an account, and what to do for each |
@@ -266,11 +339,27 @@ Customers open it as **DNS Manager** on their service. It has:
 - an overview with the number of domains, records and the nameservers;
 - domains: add, delete, import and download a zone file. Delete asks first on a page of its own. An
   import replaces the domain's records, so the customer has to confirm that the file is complete;
-- records: add, edit and delete A, AAAA, CNAME, MX, TXT, NS, SRV, CAA, PTR, TLSA, SSHFP, HTTPS and
-  NAPTR. Other types can be edited but keep their type. Locked records cannot be changed;
+- records: search, add, edit and delete A, AAAA, CNAME, ALIAS, MX, TXT, NS, SRV, CAA, PTR, TLSA, SSHFP,
+  HTTPS and NAPTR. Other types can be edited but keep their type. Locked records cannot be changed;
+- copy records: looks up the records a domain has now, so that they can be added before it moves;
+- nameservers: where the domain points now, and how to change that. See "Nameservers";
+- email service: the records for Google Workspace or Microsoft 365. Each change is shown first;
+- web redirects, if your PanelDNS plan has them;
+- change history of the last 90 days, with Undo (PanelDNS 3.245.0 or later);
+- the end date of the website's security certificate and the number of DNS lookups, if your plan has them;
 - DNSSEC on and off, with the DS record for the registrar.
 
 A suspended customer can look but not change anything.
+
+**Notes.** Customers can write a note on a record. In PanelDNS it starts with `Customer note: `. Only notes
+that start with this are shown to the customer, so a note of your own stays private.
+
+**Languages.** English, German, French, Spanish, Portuguese and Brazilian Portuguese, by the language of the
+client in HostBill. All others see English. The texts are in `lang/`, translated by a computer: let someone
+who speaks the language read them. Staff pages, logs and the standard welcome email are in English.
+
+**Extra contacts.** Which contacts can open the DNS manager is up to HostBill's own rights for the service.
+Whoever can open it can use all of it.
 
 The pages take the colour of their main buttons from your theme and follow a dark theme. The rest of
 the look is in `templates/dns.css`; an update of the module replaces that file.
@@ -284,6 +373,10 @@ the look is in `templates/dns.css`; an update of the module replaces that file.
 - The API is called over HTTPS only, the certificate is always checked, and the address must be
   public. The token, passwords and sign-in links are never logged.
 - Sign-in links are made with the stored Sub-client ID only, never with an email.
+- Web redirects belong to the whole PanelDNS account. The module compares the domain of each one before it
+  shows, changes or deletes it.
+- Records found by a lookup, and changes for email or nameservers, are worked out again on the server:
+  a form cannot bring in its own.
 - Customer pages show no raw error text. The details are in the server's PHP error log, on lines
   that start with `[paneldns-hostbill]`.
 
@@ -293,6 +386,7 @@ the look is in `templates/dns.css`; an update of the module replaces that file.
 git clone https://github.com/hostingsimple/paneldns-hostbill.git
 cd paneldns-hostbill
 php tests/module-test.php   # needs pdo_sqlite, no HostBill
+php tests/features-test.php # the features of 2.9.0
 php tests/hostbill-test.php # what HostBill calls, against classes shaped as its pages describe
 php tests/zip-test.php      # builds the release ZIP; needs bash and zip
 ```
@@ -303,6 +397,9 @@ modules/servers/paneldns/widgets/dns_manager/ the customer's page
 modules/servers/paneldns/admin/, templates/   the staff panel and actions
 modules/servers/paneldns/templates/dns.css    the look of all pages; dns.js goes with it
 modules/servers/paneldns/cron/                the daily task
+modules/servers/paneldns/lib/                 records, texts, and the pages of Quick edit
+modules/servers/paneldns/lang/                the customer's texts, one file per language
+modules/servers/paneldns/billing/metered.yml  the variables for metered billing
 shared/PanelDnsApi.php                        the API client
 shared/LicenceCheck.php                       checks the PanelDNS subscription before Create
 ```

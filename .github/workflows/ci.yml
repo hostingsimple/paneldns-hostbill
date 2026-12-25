@@ -37,6 +37,9 @@ jobs:
       - name: Module tests
         run: php tests/module-test.php
 
+      - name: Feature tests
+        run: php tests/features-test.php
+
       - name: HostBill connection tests
         run: php tests/hostbill-test.php
 
