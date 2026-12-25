@@ -268,7 +268,8 @@ $fields = (new ReflectionClass('paneldns'))->getDefaultProperties()['details'];
 check('fields 1 to 3 are user name, password and domain', array_column(array_slice($fields, 0, 3), 'name') === ['username', 'password', 'domain']);
 $options = (new ReflectionClass('paneldns'))->getDefaultProperties()['options'];
 check('the product settings of 2.5.3 kept their places', $options['option1']['name'] === 'Zone Limit' && $options['option9']['name'] === 'Auto-Create Zone on Domain Order'
-    && $options['option11']['name'] === 'Termination Grace Period (Days)' && array_keys($options) === array_map(static fn ($i) => "option{$i}", range(1, 17)));
+    && $options['option11']['name'] === 'Termination Grace Period (Days)' && array_keys($options) === array_map(static fn ($i) => "option{$i}", range(1, 20))
+    && [$options['option18']['default'], $options['option19']['default'], $options['option20']['default']] === ['0', '0', '0']);
 
 // ── Limits the customer orders ───────────────────────────────────────────────
 
@@ -334,7 +335,7 @@ foreach ([409 => ['error' => 'Zone already exists.'], 422 => ['message' => 'x', 
     [$m, $w] = service(['options' => ['option14' => '1']]);
     $w->set['POST /api/v1/zones'] = [$status, $answer];
     $page = submit($m, $add + ['name' => 'taken.example']);
-    check("a taken name says nothing about who has it (HTTP {$status})", has($page, paneldns::MSG_UNAVAILABLE) && !has($page, 'exists') && !has($page, 'Overlaps'));
+    check("a taken name says nothing about who has it (HTTP {$status})", has($page, PanelDnsLangHb::t('unavailable')) && !has($page, 'exists') && !has($page, 'Overlaps'));
 }
 
 [$m, $w] = service(['options' => ['option14' => '1', 'option12' => '8', 'option15' => "@ A 203.0.113.5|www CNAME @|@ MX 10 mail.@\n@ TXT \"v=spf1 -all\"|bad line"]]);
@@ -407,7 +408,7 @@ foreach (['javascript:alert(1)', 'http://x.example/', "https://x.example/\r\nSet
     check('not a link like ' . json_encode($url), $m->loginUrl() === null);
 }
 $w->set['POST /api/v1/sub-clients/42/sso-token'] = [403, ['error' => 'PanelDNS refuses.', 'reason' => 'sso_refused_platform_admin']];
-check('a refused sign-in shows a neutral message', has($m->customerPage(['pdns' => 'sso'], []), paneldns::MSG_NO_LOGIN) && !has($m->customerPage(['pdns' => 'sso'], []), 'refuses'));
+check('a refused sign-in shows a neutral message', has($m->customerPage(['pdns' => 'sso'], []), PanelDnsLangHb::t('login_failed')) && !has($m->customerPage(['pdns' => 'sso'], []), 'refuses'));
 
 [$m, $w] = service();
 $w->zones[1]['name'] = '"><script>x</script>';
@@ -419,7 +420,7 @@ $m = service(['fields' => ['option5' => '']])[0];
 check('a service that is not set up says so', has($m->customerPage([], []), 'being set up'));
 $m = service()[0];
 $m->connect([]);
-check('a broken connection shows no details', preg_replace('~<(style|script)>.*?</\\1>~s', '', $m->customerPage([], [])) === '<div class="dnsm" id="dns-manager"><div class="alert alert-danger" role="alert">' . paneldns::MSG_SERVER_ERROR . '</div></div>');
+check('a broken connection shows no details', preg_replace('~<(style|script)>.*?</\\1>~s', '', $m->customerPage([], [])) === '<div class="dnsm" id="dns-manager" lang="en"><div class="alert alert-danger" role="alert">' . PanelDnsLangHb::t('server_error') . '</div></div>');
 
 // Every change, for a domain of another account and without a valid token.
 $every = [
@@ -504,8 +505,8 @@ foreach (['do-record-create' => ['POST /api/v1/zones/1/records', 'added'], 'do-r
     $page = submit($m, ['pdns_action' => $action, 'record_id' => '11'] + $new);
     check("{$action} that waits for approval says so", has($page, 'sent for approval') && !has($page, "was {$word}"));
 }
-$payload = new ReflectionMethod('paneldns', 'recordPayload');
-foreach ([['A', '2001:db8::1'], ['AAAA', '203.0.113.1'], ['CNAME', 'http://x.example'], ['MX', '203.0.113.1'], ['SRV', 'sip.example.com'], ['CAA', 'letsencrypt.org'], ['TXT', "a\nb"], ['TXT', ''], ['BOGUS', 'x'], ['ALIAS', 'x.example.com']] as [$type, $content]) {
+$payload = new ReflectionMethod('PanelDnsRecordHb', 'payload');
+foreach ([['A', '2001:db8::1'], ['AAAA', '203.0.113.1'], ['CNAME', 'http://x.example'], ['MX', '203.0.113.1'], ['SRV', 'sip.example.com'], ['CAA', 'letsencrypt.org'], ['TXT', "a\nb"], ['TXT', ''], ['BOGUS', 'x'], ['ALIAS', '203.0.113.1']] as [$type, $content]) {
     try {
         $payload->invoke(null, ['name' => 'x', 'type' => $type, 'content' => $content, 'priority' => '1']);
         $refusedIt = false;
@@ -555,10 +556,10 @@ check('a delete with a warning says so in plain words', has($page = submit($m, [
 
 // Error text.
 $client = static fn (int $status, string $error, array $more = []): string => paneldns::clientError(['status' => $status, 'error' => $error] + $more, 'FALLBACK');
-check('a server error is generic', $client(502, 'x.internal') === paneldns::MSG_SERVER_ERROR && $client(0, 'curl') === paneldns::MSG_SERVER_ERROR);
+check('a server error is generic', $client(502, 'x.internal') === PanelDnsLangHb::t('server_error') && $client(0, 'curl') === PanelDnsLangHb::t('server_error'));
 check('a 401, a 403 and API words are never shown', $client(401, 'Unauthenticated.') === 'FALLBACK' && $client(403, 'Missing something.') === 'FALLBACK' && $client(422, 'The provider rejected your organisation.') === 'FALLBACK');
 check('what the customer typed wrong is shown', $client(422, "'x' is not a valid IPv4 address.") === "'x' is not a valid IPv4 address.");
-check('a duplicate record, a busy server and a lost item have their own words', $client(422, 'x', ['reason' => 'duplicate_record']) === 'This domain already has that record.' && $client(429, 'x') === paneldns::MSG_BUSY && $client(404, 'Zone 5 not found') === paneldns::MSG_NOT_FOUND);
+check('a duplicate record, a busy server and a lost item have their own words', $client(422, 'x', ['reason' => 'duplicate_record']) === 'This domain already has that record.' && $client(429, 'x') === PanelDnsLangHb::t('busy') && $client(404, 'Zone 5 not found') === PanelDnsLangHb::t('not_found'));
 
 [$m] = service();
 for ($i = 0; $i < 60; $i++) $page = $m->customerPage(['pdns' => 'none'], []);
@@ -578,7 +579,7 @@ $records = $m->customerPage(['pdns' => 'records', 'zone' => '1'], []);
 $zones   = $m->customerPage(['pdns' => 'zones'], []);
 $css     = (string) file_get_contents(__DIR__ . '/../modules/servers/paneldns/templates/dns.css');
 $js      = (string) file_get_contents(__DIR__ . '/../modules/servers/paneldns/templates/dns.js');
-check('every page is one block with its style and script', str_starts_with($records, '<div class="dnsm" id="dns-manager"><style>' . $css . '</style>') && str_ends_with($records, '<script>' . $js . '</script></div>'));
+check('every page is one block with its style and script', str_starts_with($records, '<div class="dnsm" id="dns-manager" lang="en"><style>' . $css . '</style>') && str_ends_with($records, '<script>' . $js . '</script></div>'));
 check('every style only applies inside that block', (function (string $css): bool {
     $css = (string) preg_replace(['~/\*.*?\*/~s', '/"[^"]*"/'], ['', '""'], $css);
     preg_match_all('/(?:^|[{};])\s*([^{};@]+)\{/', $css, $m);
@@ -612,7 +613,7 @@ foreach (['zones' => $zones, 'records' => $records] as $what => $html) {
 check('from a domain, the panel link knows where to come back to', has($records, 'href="/?pdns=sso&amp;zone=1"'));
 $w->set['POST /api/v1/sub-clients/42/sso-token'] = [500, ['error' => 'x']];
 $html = $bare($m->customerPage(['pdns' => 'sso', 'zone' => '1'], []));
-check('a panel that does not open offers Quick edit of that domain, and another try', has($html, paneldns::MSG_NO_LOGIN, 'href="/?pdns=records&amp;zone=1" class="btn btn-default"', 'href="/?pdns=sso&amp;zone=1" class="btn btn-default"'));
+check('a panel that does not open offers Quick edit of that domain, and another try', has($html, PanelDnsLangHb::t('login_failed'), 'href="/?pdns=records&amp;zone=1" class="btn btn-default"', 'href="/?pdns=sso&amp;zone=1" class="btn btn-default"'));
 check('or of all domains', has($bare($m->customerPage(['pdns' => 'sso'], [])), 'href="/?pdns=zones" class="btn btn-default"'));
 check('and an address with something else in it adds nothing', !has($m->customerPage(['pdns' => 'sso', 'zone' => '"><b>'], []), '"><b>'));
 [$m, $w] = service();
@@ -626,7 +627,7 @@ $html = $m->customerPage(['pdns' => 'sso', 'zone' => '1'], []);
 check('from a domain, the panel opens at that domain', $w->body('POST', '/api/v1/sub-clients/42/sso-token') === ['zone_id' => 1] && has($html, 'Opening your DNS control panel'));
 $w->set[$sso] = [422, ['ok' => false, 'error' => 'That zone is not one of this sub-client\'s zones.', 'code' => 422, 'reason' => 'zone_not_of_sub_client']];
 $html = $bare($m->customerPage(['pdns' => 'sso', 'zone' => '9'], []));
-check('another account\'s domain, or one that is gone, does not open the panel', has($html, paneldns::MSG_NOT_FOUND, 'mine.example') && !has($html, 'sso/abc') && !has($html, 'theirs.example') && !has($html, 'sub-client'));
+check('another account\'s domain, or one that is gone, does not open the panel', has($html, PanelDnsLangHb::t('not_found'), 'mine.example') && !has($html, 'sso/abc') && !has($html, 'theirs.example') && !has($html, 'sub-client'));
 unset($w->set[$sso]);
 
 $w->subs[42]['status'] = 'suspended';
@@ -663,7 +664,7 @@ $askZone   = $m->customerPage(['pdns' => 'zone-delete', 'zone' => '1'], []);
 $askRecord = $m->customerPage(['pdns' => 'record-delete', 'zone' => '1', 'record' => '11'], [], '/?pdns=record-delete&zone=1&record=11');
 check('Delete is a link to a page that asks, and that page changes nothing', $w->changes() === [] && has($zones, 'pdns=zone-delete&amp;zone=1') && has($records, 'pdns=record-delete&amp;zone=1&amp;record=11') && !has($zones . $records, 'do-zone-delete') && !has($zones . $records, 'do-record-delete'));
 check('it names the domain, and offers a copy and a way back', has($askZone, 'Delete mine.example?', 'cannot be undone', 'pdns=zone-export&amp;zone=1', 'name="pdns_action" value="do-zone-delete"', 'name="zone_id" value="1"', '>Keep it</a>') && substr_count($askZone, '<form') === 1);
-check('it shows the record: its name, type and value', has($askRecord, 'Delete this A record?', 'www.mine.example', '203.0.113.10', 'cannot be undone', 'value="do-record-delete"', 'name="record_id" value="11"', '>Keep it</a>') && !has($askRecord, 'record=11'));
+check('it shows the record: its name, type and value', has($askRecord, 'Delete this A record?', 'www.mine.example', '203.0.113.10', 'can stop working', 'value="do-record-delete"', 'name="record_id" value="11"', '>Keep it</a>') && !has($askRecord, 'record=11'));
 foreach (['another account\'s domain' => ['zone-delete', '9', ''], 'its record' => ['record-delete', '9', '91'], 'a record of another domain' => ['record-delete', '1', '91'], 'no record' => ['record-delete', '1', '']] as $what => [$p, $zone, $record]) {
     check("it does not ask about {$what}", has($page = $m->customerPage(['pdns' => $p, 'zone' => $zone, 'record' => $record], []), 'could not find that') && !has($bare($page), 'btn-danger') && !has($page, 'theirs.example'));
 }
@@ -694,11 +695,11 @@ check('and another account\'s domain is not in the list', !has($page = service()
 
 // IMPORT-LIST-01: the import page lists only domains that can take a file.
 [$m, $w] = service();
-check('with nothing left out, the import page says nothing about it', !has($m->customerPage(['pdns' => 'zone-import'], []), paneldns::MSG_NO_IMPORT));
+check('with nothing left out, the import page says nothing about it', !has($m->customerPage(['pdns' => 'zone-import'], []), PanelDnsLangHb::t('import_not_listed')));
 $w->zones[2] = ['id' => 2, 'name' => 'paused.example', 'status' => 'suspended'] + $w->zones[1];
 $w->zones[3] = ['id' => 3, 'name' => 'copied.example', 'kind' => 'secondary'] + $w->zones[1];
 $page = $m->customerPage(['pdns' => 'zone-import', 'zone' => '2'], []);
-check('paused and copied domains are not listed, and the page says why', has($page, '<option value="1">mine.example', paneldns::MSG_NO_IMPORT) && !has($page, 'paused.example') && !has($page, 'copied.example'));
+check('paused and copied domains are not listed, and the page says why', has($page, '<option value="1">mine.example', PanelDnsLangHb::t('import_not_listed')) && !has($page, 'paused.example') && !has($page, 'copied.example'));
 foreach ([2, 3] as $id) {
     $page = submit($m, ['pdns_action' => 'do-zone-import', 'zone_id' => (string) $id, 'bind' => '; my text', 'replace_ok' => '1']);
     check("a file for domain {$id} is refused on the server too, and the text is kept", $w->changes() === [] && has($page, 'Nothing was imported', '; my text</textarea>'));
@@ -709,9 +710,9 @@ check('with no domain that can take a file there is no form', has($page = $m->cu
 check('the result of an action is marked for the focus', has(submit($m, ['pdns_action' => 'do-record-delete', 'zone_id' => '1', 'record_id' => '11']), '<div tabindex="-1" data-dnsm-message class="alert alert-success" role="status">The record was deleted.'));
 
 $form = $part($records, 'id="pdns-record-new"', '</form>');
-preg_match_all('/<option value="(\w+)"/', $form, $m1);
-check('the form offers every type, the usual ones first, each with its use', $m1[1] === array_merge(paneldns::COMMON_TYPES, array_values(array_diff(array_keys(paneldns::RECORD_TYPES), paneldns::COMMON_TYPES)))
-    && array_keys(paneldns::RECORD_USES) === array_keys(paneldns::RECORD_TYPES) && has($form, '>MX: mail server<', 'id="pdns-hint-new">203.0.113.10<'));
+preg_match_all('/<option value="(\w+)" data-example/', $form, $m1);
+check('the form offers every type, the usual ones first, each with its use', $m1[1] === array_merge(PanelDnsTextHb::COMMON_TYPES, array_values(array_diff(array_keys(PanelDnsTextHb::RECORD_TYPES), PanelDnsTextHb::COMMON_TYPES)))
+    && !in_array('', array_map(static fn ($t) => PanelDnsLangHb::t('use_' . strtolower($t)), array_keys(PanelDnsTextHb::RECORD_TYPES)), true) && has($form, '>MX: mail server<', 'id="pdns-hint-new">203.0.113.10<'));
 check('the TTL is folded away, and open when it is not the usual one', has($form, '<details><summary>') && has((function () {
     [$m, $w] = service();
     $w->records[1][11]['ttl'] = 60;
@@ -724,7 +725,7 @@ check('the form is closed until it is needed, and there is one', has($records, '
     return has($m->customerPage(['pdns' => 'records', 'zone' => '1'], []), '<details open><summary><span class="dnsm-i dnsm-i-plus"', 'no records yet');
 })());
 
-foreach (['priority' => ['MX', 'mail.example.com', 'need a priority'], 'content' => ['A', 'x', 'IPv4 address']] as $field => [$type, $value, $why]) {
+foreach (['priority' => ['MX', 'mail.example.com', 'need a priority'], 'content' => ['A', 'x', 'Enter an IPv4 address']] as $field => [$type, $value, $why]) {
     [$m, $w] = service();
     $page = submit($m, ['pdns_action' => 'do-record-create', 'zone_id' => '1', 'name' => 'mail', 'type' => $type, 'content' => $value]);
     $form = $part($page, 'id="pdns-record-new"', '</form>');
@@ -821,7 +822,7 @@ $m->contexts = [20 => $context('a@example.com', '20')];
 $m->canSave  = true;
 $w->set['POST /api/v1/sub-clients'] = [422, ['message' => 'x', 'errors' => ['email' => ['The email has already been taken.']]]];
 $m->bulkSync();
-check('Bulk Sync never links an account by email', $m->saved === [] && has($m->said(), 'Check who owns it') && !has($m->said(), '#42'));
+check('Bulk Sync never links an account by email', $m->saved === [] && has($m->said(), 'check who owns that account') && !has($m->said(), '#42'));
 [$m, $w] = service();
 check('Bulk Sync says so when HostBill\'s services cannot be read', !$m->bulkSync() && has($m->said(), 'nothing was checked'));
 

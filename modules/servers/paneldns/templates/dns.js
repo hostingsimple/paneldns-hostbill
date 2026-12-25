@@ -29,6 +29,10 @@
     root.setAttribute('data-tone', (ground[0] * 299 + ground[1] * 587 + ground[2] * 114) / 1000 < 110 ? 'dark' : 'light');
   }
   paint();
+
+  // On a phone the tabs slide sideways: show the current one.
+  var tab = root.querySelector('.dnsm-tabs [aria-current]');
+  if (tab) { var row = tab.closest('.dnsm-tabs'); row.scrollLeft = tab.offsetLeft - row.offsetLeft - 40; }
   if (window.MutationObserver) {
     var watch = new MutationObserver(paint);
     [document.documentElement, document.body].forEach(function (n) { watch.observe(n, { attributes: true, attributeFilter: ['class', 'style', 'data-theme', 'data-bs-theme'] }); });
@@ -47,14 +51,40 @@
     root.querySelectorAll('form[data-sent]').forEach(function (f) { f.removeAttribute('data-sent'); });
   });
 
-  // The record form: the example of the chosen type, and the priority only where there is one.
+  // Email setup: a field that only one mail service needs is shown only for that one.
+  root.querySelectorAll('[data-dnsm-mail]').forEach(function (field) {
+    var services = field.closest('form').querySelectorAll('input[name=pdnsmail]');
+    function show() {
+      field.hidden = !Array.prototype.some.call(services, function (s) {
+        return s.checked && s.value === field.getAttribute('data-dnsm-mail');
+      });
+    }
+    services.forEach(function (s) { s.addEventListener('change', show); });
+    show();
+  });
+
+  // The record form: what the chosen type needs, and an example of it.
   var form = root.querySelector('form[id^=pdns-record-]'), type = form && form.elements.type;
-  if (!type || !type.options) return; // a type that cannot be changed here is not a list
+  if (!type) return;
   var example = form.querySelector('[id^=pdns-hint-]'), priority = form.querySelector('.pdns-priority');
+  var value = form.querySelector('.pdns-value'), label = form.querySelector('.pdns-value-label'), sets = form.querySelectorAll('[data-dnsm-parts]');
+  // SRV, CAA, TLSA and SSHFP have fields of their own instead of one value.
+  function parts(name) {
+    var any = false;
+    sets.forEach(function (set) {
+      var on = set.getAttribute('data-dnsm-parts') === name;
+      set.hidden = set.disabled = !on;
+      any = any || on;
+    });
+    if (value) value.hidden = value.querySelector('input,textarea').disabled = any;
+  }
+  if (!type.options) { parts(type.value); return; } // a type that cannot be changed here is not a list
   function show() {
     var chosen = type.options[type.selectedIndex];
-    example.textContent = chosen.getAttribute('data-example');
+    if (example) example.textContent = chosen.getAttribute('data-example');
+    if (label) label.textContent = chosen.getAttribute('data-label');
     priority.hidden = !chosen.hasAttribute('data-priority');
+    parts(chosen.value);
   }
   form.querySelector('[id^=pdns-prio-]').hidden = true; // it says what this script does
   type.addEventListener('change', show);

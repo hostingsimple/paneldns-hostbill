@@ -13,7 +13,7 @@
         </div>
     </div>
     {foreach from=$paneldns_said item=line}
-    <div class="alert {if $line.ok}alert-info{else}alert-danger{/if}" role="status">{$line.text|escape}</div>
+    <div class="alert {if $line.ok}alert-info{else}alert-danger{/if}" role="status">{$line.text|escape}{if $line.link}<p class="dnsm-actions"><a class="btn btn-default" href="{$line.link|escape}" target="_blank" rel="noopener noreferrer"><span class="dnsm-i dnsm-i-out" aria-hidden="true"></span>Open the client's control panel</a></p>{/if}</div>
     {/foreach}
     {if $paneldns_expired}
     <section class="dnsm-panel" aria-labelledby="dnsm-expired">

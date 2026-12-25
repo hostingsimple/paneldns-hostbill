@@ -1,5 +1,56 @@
 # Changelog
 
+## v2.9.0 — 2026-12-25
+
+More that customers can do in Quick edit, and more for staff and billing. **Nobody has run this version
+inside a real HostBill yet**: README.md has a list to go through on a test copy. No saved field changed.
+
+Upgrading: copy all files. There are three new folders: `billing`, `lang` and `lib`. The three new
+settings are off. **Open DNS control panel** is still the main button on every page.
+
+### Customers
+
+- **Copy the records of a domain (SCAN-01).** After a domain is added, or later from its page, the
+  module looks up which records it has now and the customer ticks which to add. DNS gives no full list,
+  and the page says so.
+- **Easier record forms (RECORD-FORM-01).** SRV, CAA, TLSA and SSHFP have a field for each part.
+  ALIAS records can be added.
+- **Notes on records (RECORD-NOTE-01).** Customers can write a note on a record. They see only their own
+  notes, never one that you wrote in PanelDNS.
+- **Nameservers (NS-CHANGE-01).** A page checks whether the domain points here. With the new setting
+  **Customers Can Change Nameservers of Domains Registered Here**, one button changes the nameservers
+  of a domain the client bought from you. It shows them before and after, and asks about DNSSEC first.
+- **Google Workspace and Microsoft 365 (EMAIL-SETUP-01).** The module shows which records it will add,
+  change and delete, and does it after a click.
+- **Search (SEARCH-01)** in long lists of domains and records, which now come in pages.
+- **Web redirects (REDIRECTS-01)** send a web address on to another one, if your PanelDNS plan has them.
+- **Change history with Undo (HISTORY-01)** for the records of the last 90 days.
+- **Certificates and lookups (ZONE-INFO-01).** A domain's page says when its website's security certificate
+  ends, and how many DNS lookups there were in the last 24 hours. That is a total, without addresses
+  of visitors.
+- **Other languages (LANG-01):** German, French, Spanish, Portuguese and Brazilian Portuguese, by the
+  language of the client in HostBill. They were translated by a computer.
+
+### Staff and billing
+
+- **Login as Client (STAFF-LOGIN-01)**, a new staff action, gives a link into the customer's DNS control
+  panel. It works once, for a minute, and is not logged.
+- **Call log (API-LOG-01).** With **Log Every PanelDNS Call** on, each call is in HostBill's log of the
+  service, without tokens, passwords or sign-in links.
+- **Two DNS services for one client (SECOND-SERVICE-01).** The second service gets an account of its
+  own, instead of an error about the email. The customer opens it from HostBill only.
+- **Metered billing (METERED-01).** With **Report Usage for Metered Billing** on, the daily task
+  reports the number of domains and records of each service. Read "Billing by usage" in README.md first:
+  one setting of HostBill must be right, or customers pay too much.
+- **Synchronisation and import (SYNC-01).** HostBill's Synchronize sees whether an account is active,
+  suspended or gone. An imported account brings its email and its Sub-client ID.
+- **SOA Email** now says in its name that it is only used in the welcome email.
+
+### Not in this version
+
+Being a choice under HostBill's own **DNS Services**, and a "Manage DNS" link on the domain page.
+HostBill has no public description of how a module does that.
+
 ## v2.8.1 — 2026-12-25
 
 Two small changes to the customer's DNS manager. **Nobody has run this version inside a real HostBill

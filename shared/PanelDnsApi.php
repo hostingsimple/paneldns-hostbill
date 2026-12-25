@@ -26,7 +26,7 @@ class PanelDnsApiHb
      * names the integration an org uses from the `paneldns-hostbill/` prefix. Up to 2.5.2 this
      * was a separate constant that always said 1.0.0. Equal to the module class's $version.
      */
-    const MODULE_VERSION = '2.8.1';
+    const MODULE_VERSION = '2.9.0';
 
     /** @var string */ private $baseUrl;
     /** @var string */ private $apiKey;
@@ -95,6 +95,40 @@ class PanelDnsApiHb
     public function delete(string $path): array
     {
         return $this->request('DELETE', $this->baseUrl . $path);
+    }
+
+    /** ON-BEHALF-01: PanelDNS then says "you" for this change in the customer's own history. */
+    const ON_BEHALF_HEADER = 'X-PanelDNS-On-Behalf-Of: sub-client';
+
+    private bool $onBehalf = false;
+
+    /**
+     * ON-BEHALF-01 (2.9.0): a change the customer makes here, as opposed to one by staff or by the
+     * module itself. An older PanelDNS ignores the header.
+     */
+    public function customerWrite(string $method, string $path, ?array $body = null): array
+    {
+        $this->onBehalf = true;
+        try {
+            return $this->request(strtoupper($method), $this->baseUrl . $path, $body);
+        } finally {
+            $this->onBehalf = false;
+        }
+    }
+
+    /** @return string[] headers that differ per call */
+    protected function callHeaders(): array
+    {
+        return $this->onBehalf ? [self::ON_BEHALF_HEADER] : [];
+    }
+
+    /**
+     * QUEUE-FULL-01: a 429 that is not about speed: too many changes to this zone wait for
+     * approval. Waiting a minute does not help, and other calls work.
+     */
+    private static function isQueueFull(int $status, string $raw): bool
+    {
+        return $status === 429 && stripos($raw, 'pending changes') !== false;
     }
 
     // ── Health / status ───────────────────────────────────────────────────────
@@ -234,7 +268,7 @@ class PanelDnsApiHb
         }
 
         $retryAfter = null;
-        if ($status === 429) {
+        if ($status === 429 && !self::isQueueFull($status, $raw)) {
             $retryAfter = self::retryAfterSeconds($res['retry_after']);
             self::$blockedUntil[$identity] = time() + $retryAfter;
         }
@@ -255,6 +289,7 @@ class PanelDnsApiHb
             'Accept: application/json',
             'Authorization: Bearer ' . $this->apiKey,
             'User-Agent: ' . self::userAgent(),
+            ...$this->callHeaders(),
         ];
         $opts = [
             CURLOPT_RETURNTRANSFER => true,
@@ -372,7 +407,11 @@ class PanelDnsApiHb
             'status'      => $status,
             'data'        => is_array($decoded) ? ($body['data'] ?? $body) : null,
             'error'       => $ok ? null : self::errorText($body, $status, $retryAfter),
-            'reason'      => (!$ok && is_string($body['reason'] ?? null)) ? $body['reason'] : null,
+            'reason'      => match (true) {
+                self::isQueueFull($status, $raw)                 => 'approval_queue_full',
+                !$ok && is_string($body['reason'] ?? null)       => $body['reason'],
+                default                                          => null,
+            },
             'errors'      => (!$ok && is_array($body['errors'] ?? null)) ? $body['errors'] : null,
             // DELETE-WARN-01: a 200 zone delete can carry a `warning` (the DNS server refused).
             'warning'     => ($ok && is_string($body['warning'] ?? null)) ? $body['warning'] : null,
