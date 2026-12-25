@@ -67,7 +67,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * Module version — bump in lockstep with the repo release tag and
      * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
      */
-    protected $version = '2.8.0';
+    protected $version = '2.8.1';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
@@ -2030,19 +2030,23 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * Minted by the stored Sub-client ID only: no email or other customer-controlled value
      * ever chooses who is signed in. LOGIN-URL-01 (2.6.0): the link is used exactly as
      * PanelDNS gives it (it can be on the reseller's own portal domain).
+     *
+     * ZONE-LINK-01 (2.8.1): $zone is the domain the panel opens at; PanelDNS checks that it is
+     * this account's. $reason is PanelDNS's code when it refuses.
      */
-    public function loginUrl(): ?string
+    public function loginUrl(int $zone = 0, ?string &$reason = null): ?string
     {
         $id = $this->subClientId();
         if (!$this->api || $id <= 0) {
             return null;
         }
-        $resp = $this->api->mintSubClientSsoToken($id);
+        $resp = $this->api->mintSubClientSsoToken($id, $zone > 0 ? $zone : null);
         $url  = $resp['ok'] && is_string($resp['data']['login_url'] ?? null) ? $resp['data']['login_url'] : '';
         // SEC: no javascript: or data: link, and nothing that can break out of a header.
         if (preg_match('#^https://[^\s"\'<>\\\\]+$#D', $url) === 1) {
             return $url;
         }
+        $reason = is_string($resp['reason'] ?? null) ? $resp['reason'] : null;
         $this->staffLog("no sign-in link for sub-client #{$id}: " . (self::isSsoRefusedPlatformAdmin($resp)
             ? 'PanelDNS does not sign in a platform administrator (sso_refused_platform_admin)'
             : ($resp['error'] ?? 'the answer has no https login_url')));
@@ -2170,7 +2174,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * Where am I: the same line on every page. $can is canChange().
      *
      * PANEL-FIRST-01 (2.8.0): the DNS control panel is the main button of every page; these pages
-     * are for a quick change. $zone is the domain to come back to when the panel does not open.
+     * are for a quick change. $zone is the domain the panel opens at, and to come back to when it does not.
      */
     private function nav(string $on, bool $can, int $zone = 0): string
     {
@@ -2784,11 +2788,17 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         if ($resp['data'] === []) {
             return $out . $this->notice('info', 'You have no domains here yet. Add one first.');
         }
+        // IMPORT-LIST-01 (2.8.1): only domains whose records can be changed here.
+        $zones = array_filter($resp['data'], self::takesImport(...));
+        if ($zones === []) {
+            return $out . $this->notice('info', 'None of your domains can take a file right now. ' . self::MSG_NO_IMPORT);
+        }
         $typed   = $this->typed['import'] ?? [];
         $chosen  = (string) ($typed['zone_id'] ?? $this->input($this->get, 'zone'));
         $copy    = 'choose Download next to the domain in <a href="' . $this->h($this->pageUrl('zones')) . '">your domains</a>.';
+        $hidden  = count($zones) < count($resp['data']);
         $options = '<option value="">Choose a domain</option>';
-        foreach ($resp['data'] as $zone) {
+        foreach ($zones as $zone) {
             $id       = (string) ($zone['id'] ?? '');
             $options .= '<option value="' . $this->h($id) . '"' . ($id === $chosen ? ' selected' : '') . '>' . $this->h($zone['name'] ?? '') . '</option>';
             $copy     = $id === $chosen ? '<a href="' . $this->h($this->pageUrl('zone-export', ['zone' => $id])) . '">Download the records of ' . $this->h($zone['name'] ?? '') . '</a>.' : $copy;
@@ -2796,11 +2806,21 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return $out . $this->formOpen('do-zone-import', [], 'zones')
             // IMPORT-CONFIRM-01 (2.7.1): PanelDNS replaces the records the domain has.
             . '<div class="alert alert-warning"><p><strong>An import replaces the records the domain has now.</strong></p><p>Records that are not in the file can be lost, and your website or email with them. Save a copy first: ' . $copy . '</p></div>'
-            . '<div class="form-group dnsm-narrow"><label for="pdns-zone">Domain</label><select id="pdns-zone" name="zone_id" class="form-control" required>' . $options . '</select></div>'
+            . '<div class="form-group dnsm-narrow"><label for="pdns-zone">Domain</label><select id="pdns-zone" name="zone_id" class="form-control" required' . ($hidden ? ' aria-describedby="pdns-zone-help"' : '') . '>' . $options . '</select>'
+            . ($hidden ? '<p class="dnsm-help" id="pdns-zone-help">' . self::MSG_NO_IMPORT . '</p>' : '') . '</div>'
             . '<div class="form-group"><label for="pdns-bind">Zone file (BIND format)</label><textarea id="pdns-bind" name="bind" class="form-control dnsm-mono" rows="10" maxlength="' . self::IMPORT_MAX_CHARS . '" required autocapitalize="none" spellcheck="false" aria-describedby="pdns-bind-help">'
             . $this->h($typed['bind'] ?? '') . '</textarea><p class="dnsm-help" id="pdns-bind-help">Up to 51,200 characters.</p></div>'
             . '<label class="dnsm-check"><input type="checkbox" name="replace_ok" value="1" required><span>The file has every record I want to keep.</span></label>'
             . '<div class="dnsm-actions dnsm-submit"><button type="submit" class="btn btn-primary">Import</button></div></form>';
+    }
+
+    /** IMPORT-LIST-01: which domains the import page leaves out. */
+    const MSG_NO_IMPORT = 'Paused domains, and domains whose records are copied from another server, are not listed.';
+
+    /** IMPORT-LIST-01: PanelDNS refuses a file for a paused domain and for a copied one. */
+    private static function takesImport(array $zone): bool
+    {
+        return ($zone['status'] ?? '') !== 'suspended' && ($zone['kind'] ?? 'primary') !== 'secondary';
     }
 
     /** The page behind "Open DNS control panel": forwards to a fresh sign-in link. */
@@ -2810,10 +2830,15 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $this->flash('error', self::MSG_NO_LOGIN);
             return $this->renderOverview();
         }
-        $url = $this->loginUrl();
+        $zone = (int) $this->input($this->get, 'zone');
+        $url  = $this->loginUrl($zone, $reason);
+        if ($url === null && $reason === 'zone_not_of_sub_client') {
+            // Deleted or moved since the page was made, or never this customer's.
+            $this->flash('error', self::MSG_NOT_FOUND);
+            return $this->renderZonesList();
+        }
         if ($url === null) {
             // PANEL-FIRST-01 (2.8.0): the way on is Quick edit. That page checks whose domain it is.
-            $zone = (int) $this->input($this->get, 'zone');
             return $this->nav('zones', false) . '<div class="alert alert-danger" role="alert" tabindex="-1" data-dnsm-message><p>' . $this->h(self::MSG_NO_LOGIN) . '</p><p>You can also make your change here, with Quick edit.</p><div class="dnsm-actions">'
                 . $this->link($zone > 0 ? $this->pageUrl('records', ['zone' => $zone]) : $this->pageUrl('zones'), 'Quick edit', 'btn-default', '', 'edit')
                 . $this->link($this->pageUrl('sso', $zone > 0 ? ['zone' => $zone] : []), 'Try again', 'btn-default', '', 'sync') . '</div></div>';
@@ -2959,8 +2984,13 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             return $this->renderZoneImport();
         };
         // SEC-H9: ownership before anything is done with the text.
-        if ($this->fetchOwnZone($zoneId) === null) {
+        $zone = $this->fetchOwnZone($zoneId);
+        if ($zone === null) {
             return $refuse($zoneId > 0 ? self::MSG_NOT_FOUND : 'Choose a domain.');
+        }
+        if (!self::takesImport($zone)) {
+            $this->typed['import'] = ['bind' => $text];
+            return $refuse('A file cannot be imported into this domain right now, because it is paused or copied from another server. Nothing was imported.');
         }
         if ($text === '') {
             return $refuse('Paste the text of your zone file.');

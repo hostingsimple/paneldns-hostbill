@@ -618,6 +618,17 @@ check('and an address with something else in it adds nothing', !has($m->customer
 [$m, $w] = service();
 $html = $m->customerPage(['pdns' => 'sso'], []);
 check('the sign-in page works without JavaScript too', has($html, 'Opening your DNS control panel', 'href="https://dns.reseller.example/sso/abc?x=1&amp;y=2" class="btn btn-primary">Continue</a>'));
+
+// ZONE-LINK-01: from a domain's page, the panel opens at that domain.
+$sso = 'POST /api/v1/sub-clients/42/sso-token';
+check('without a domain, the panel is asked for no domain', $w->body('POST', '/api/v1/sub-clients/42/sso-token') === []);
+$html = $m->customerPage(['pdns' => 'sso', 'zone' => '1'], []);
+check('from a domain, the panel opens at that domain', $w->body('POST', '/api/v1/sub-clients/42/sso-token') === ['zone_id' => 1] && has($html, 'Opening your DNS control panel'));
+$w->set[$sso] = [422, ['ok' => false, 'error' => 'That zone is not one of this sub-client\'s zones.', 'code' => 422, 'reason' => 'zone_not_of_sub_client']];
+$html = $bare($m->customerPage(['pdns' => 'sso', 'zone' => '9'], []));
+check('another account\'s domain, or one that is gone, does not open the panel', has($html, paneldns::MSG_NOT_FOUND, 'mine.example') && !has($html, 'sso/abc') && !has($html, 'theirs.example') && !has($html, 'sub-client'));
+unset($w->set[$sso]);
+
 $w->subs[42]['status'] = 'suspended';
 (new ReflectionClass('paneldns'))->setStaticPropertyValue('summaryCache', []);
 $html = $bare($m->customerPage([], []));
@@ -680,6 +691,20 @@ check('when PanelDNS does not answer, the overview asks once', count($w->calls) 
 
 check('Import on a domain\'s page chooses that domain', has($records, 'pdns=zone-import&amp;zone=1') && has(service()[0]->customerPage(['pdns' => 'zone-import', 'zone' => '1'], []), '<option value="1" selected>', '>Download the records of mine.example</a>'));
 check('and another account\'s domain is not in the list', !has($page = service()[0]->customerPage(['pdns' => 'zone-import', 'zone' => '9'], []), 'theirs.example') && !has($bare($page), ' selected'));
+
+// IMPORT-LIST-01: the import page lists only domains that can take a file.
+[$m, $w] = service();
+check('with nothing left out, the import page says nothing about it', !has($m->customerPage(['pdns' => 'zone-import'], []), paneldns::MSG_NO_IMPORT));
+$w->zones[2] = ['id' => 2, 'name' => 'paused.example', 'status' => 'suspended'] + $w->zones[1];
+$w->zones[3] = ['id' => 3, 'name' => 'copied.example', 'kind' => 'secondary'] + $w->zones[1];
+$page = $m->customerPage(['pdns' => 'zone-import', 'zone' => '2'], []);
+check('paused and copied domains are not listed, and the page says why', has($page, '<option value="1">mine.example', paneldns::MSG_NO_IMPORT) && !has($page, 'paused.example') && !has($page, 'copied.example'));
+foreach ([2, 3] as $id) {
+    $page = submit($m, ['pdns_action' => 'do-zone-import', 'zone_id' => (string) $id, 'bind' => '; my text', 'replace_ok' => '1']);
+    check("a file for domain {$id} is refused on the server too, and the text is kept", $w->changes() === [] && has($page, 'Nothing was imported', '; my text</textarea>'));
+}
+unset($w->zones[1]);
+check('with no domain that can take a file there is no form', has($page = $m->customerPage(['pdns' => 'zone-import'], []), 'None of your domains can take a file') && !has($page, '<form'));
 [$m] = service();
 check('the result of an action is marked for the focus', has(submit($m, ['pdns_action' => 'do-record-delete', 'zone_id' => '1', 'record_id' => '11']), '<div tabindex="-1" data-dnsm-message class="alert alert-success" role="status">The record was deleted.'));
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## v2.8.1 — 2026-12-25
+
+Two small changes to the customer's DNS manager. **Nobody has run this version inside a real HostBill
+yet.** No setting or saved field changed.
+
+- **The panel opens at the domain (ZONE-LINK-01).** On a domain's page, **Open DNS control panel** now
+  opens the panel at that domain, not at the list. It needs PanelDNS 3.245.0 or later; an older one
+  still opens the list. A domain that is gone, or is not the customer's, does not open the panel.
+- **Import lists only domains that can take a file (IMPORT-LIST-01).** Paused domains, and domains
+  whose records are copied from another server, are left out, and the page says so. Such an import is
+  also refused before anything is sent to PanelDNS; the text the customer pasted is kept.
+
 ## v2.8.0 — 2026-12-25
 
 A new look for the customer and staff pages. **Nobody has run this version inside a real HostBill

@@ -26,7 +26,7 @@ class PanelDnsApiHb
      * names the integration an org uses from the `paneldns-hostbill/` prefix. Up to 2.5.2 this
      * was a separate constant that always said 1.0.0. Equal to the module class's $version.
      */
-    const MODULE_VERSION = '2.8.0';
+    const MODULE_VERSION = '2.8.1';
 
     /** @var string */ private $baseUrl;
     /** @var string */ private $apiKey;
@@ -170,7 +170,15 @@ class PanelDnsApiHb
 
     public function subClientSummary(int $id): array { return $this->get("/api/v1/sub-clients/{$id}/summary"); }
 
-    public function mintSubClientSsoToken(int $id): array { return $this->post("/api/v1/sub-clients/{$id}/sso-token"); }
+    /**
+     * ZONE-LINK-01 (2.8.1): with $zoneId the link opens that zone. PanelDNS refuses a zone of
+     * another sub-client (reason zone_not_of_sub_client); one older than 3.245.0 does not know the
+     * field and opens the list of zones.
+     */
+    public function mintSubClientSsoToken(int $id, ?int $zoneId = null): array
+    {
+        return $this->post("/api/v1/sub-clients/{$id}/sso-token", $zoneId !== null ? ['zone_id' => $zoneId] : []);
+    }
 
     /** SETUP-CHECK-01: what this API token may do. An older PanelDNS answers 404. */
     public function tokenInfo(): array { return $this->get('/api/v1/token'); }
