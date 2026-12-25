@@ -22,6 +22,14 @@
  *   - The table hb_accounts holds the services:
  *     https://hooks.hostbillapp.com/accounts/before_accountcreate.html
  *
+ *   - The customer's page is a "client function" (widgets/), the staff panel an admin
+ *     controller (admin/) and the daily task a cron controller (cron/); sources in those files.
+ *   - Events: a method named after the event, in a class that implements Observer:
+ *     https://hooks.hostbillapp.com/ (2023) and
+ *     https://web.archive.org/web/20120610042743/http://dev.hostbillapp.com/dev-kit/advanced-topics/module-events/
+ *   - Modules can call HostBill's API with `new ApiWrapper()`:
+ *     https://api2.hostbillapp.com/local.html (2025)
+ *
  * Methods marked "NOT CONFIRMED" are entry points HostBill's public documentation does not
  * mention: they work when called, but nothing shows that HostBill calls them.
  *
@@ -37,7 +45,20 @@
 require_once __DIR__ . '/../../../shared/PanelDnsApi.php';
 require_once __DIR__ . '/../../../shared/LicenceCheck.php';
 
-class paneldns extends HostingModule
+/** Stands in for Observer below when this HostBill has none. */
+interface PanelDnsNoEventsHb
+{
+}
+
+// EVENTS-01: HostBill sends events to a module that implements its interface Observer. Naming
+// an interface that does not exist, or one with methods this class lacks, would stop the module
+// from loading, so then it loads without events and the staff panel says so.
+class_alias(
+    interface_exists('Observer') && (new ReflectionClass('Observer'))->getMethods() === [] ? 'Observer' : 'PanelDnsNoEventsHb',
+    'PanelDnsEventsHb'
+);
+
+class paneldns extends HostingModule implements PanelDnsEventsHb
 {
     /** Displayed in HostBill admin when choosing a module. */
     protected $description = 'PanelDNS — Sub-client DNS Hosting (Reseller)';
@@ -46,7 +67,7 @@ class paneldns extends HostingModule
      * Module version — bump in lockstep with the repo release tag and
      * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
      */
-    protected $version = '2.6.0';
+    protected $version = '2.7.0';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
@@ -135,7 +156,7 @@ class paneldns extends HostingModule
     const FIELD_DELETE_ON   = 'option6';
     const FIELD_ZONE_LIMIT  = 'option7';
 
-    /** Admin buttons, label => method. NOT CONFIRMED: `$buttons` is in no public HostBill document. */
+    /** Admin buttons, label => method. NOT CONFIRMED: `$buttons` is in no public HostBill document; see STAFF_ACTIONS. */
     protected $buttons = [
         'Resend Welcome Email' => 'resendWelcome',
         'Resync Status'        => 'resyncStatus',
@@ -150,6 +171,9 @@ class paneldns extends HostingModule
 
     /** Why there is no connection, for staff. */
     private ?string $connectProblem = null;
+
+    /** Everything told to staff, for the staff page. @var list<array{ok:bool, text:string}> */
+    private array $told = [];
 
     /** The customer's request, given to customerPage(). */
     private array $get = [];
@@ -229,15 +253,15 @@ class paneldns extends HostingModule
     {
         $report = $this->setupReport();
         foreach ($report['problems'] as $problem) {
-            $this->addError('PanelDNS: ' . $problem);
+            $this->tell(false, 'PanelDNS: ' . $problem);
         }
-        foreach ($report['notes'] as $note) {
-            $this->addInfo('PanelDNS: ' . $note);
+        foreach (array_merge($report['notes'], $this->missingInHostBill()) as $note) {
+            $this->tell(true, 'PanelDNS: ' . $note);
         }
         if ($report['problems'] !== []) {
             return false;
         }
-        $this->addInfo('PanelDNS: connection OK.');
+        $this->tell(true, 'PanelDNS: connection OK.');
         return true;
     }
 
@@ -343,7 +367,7 @@ class paneldns extends HostingModule
         // The slug must be REQUIRED_MODULE_RESELLER ('whmcs-reseller'): the server never sends
         // a bare 'reseller', which would lock every install.
         if ($err = PanelDnsLicenceCheckHb::gateOrError($this->api, PanelDnsLicenceCheckHb::REQUIRED_MODULE_RESELLER)) {
-            $this->addError(self::plain($err));
+            $this->tell(false, self::plain($err));
             return false;
         }
 
@@ -353,7 +377,7 @@ class paneldns extends HostingModule
             $resp = $this->api->patchSubClient($existing, ['status' => 'active'] + $limits);
             if ($resp['ok']) {
                 $this->setDetail(self::FIELD_DELETE_ON, '');
-                $this->addInfo("PanelDNS: sub-client #{$existing} is active again, with this service's current limits.");
+                $this->tell(true, "PanelDNS: sub-client #{$existing} is active again, with this service's current limits.");
                 return true;
             }
             if ((int) $resp['status'] !== 404) {
@@ -361,7 +385,7 @@ class paneldns extends HostingModule
             }
             // RETURN-01: the old account is gone. Set up a new one; the old number is only
             // replaced once that worked.
-            $this->addInfo("PanelDNS: sub-client #{$existing} no longer exists, so a new one is being set up.");
+            $this->tell(true, "PanelDNS: sub-client #{$existing} no longer exists, so a new one is being set up.");
         }
 
         [$newId, $generated, $resp] = $this->createSubClient(
@@ -375,7 +399,7 @@ class paneldns extends HostingModule
             // staff. Never look that account up and never store its ID: HostBill does not
             // verify client emails, so whoever typed it may not own that account.
             if (self::isEmailConflict($resp)) {
-                $this->addError(self::emailConflictMessage(trim((string) ($this->client_data['email'] ?? ''))));
+                $this->tell(false, self::emailConflictMessage(trim((string) ($this->client_data['email'] ?? ''))));
                 return false;
             }
             return $resp['ok']
@@ -389,7 +413,7 @@ class paneldns extends HostingModule
 
         // PASS-02: the HostBill password was not usable, so nobody knows this one.
         if ($generated) {
-            $this->addInfo('PanelDNS: the service password does not meet PanelDNS\'s password rule (at least '
+            $this->tell(true, 'PanelDNS: the service password does not meet PanelDNS\'s password rule (at least '
                 . self::PASSWORD_MIN . ' characters, at most ' . self::PASSWORD_MAX_BYTES . ' bytes, and not '
                 . 'found in a known data leak), so the sub-client got a random password instead. The password '
                 . 'HostBill shows will not work there; the customer can use Forgot password.');
@@ -397,21 +421,21 @@ class paneldns extends HostingModule
 
         $ns = $this->resolveNameservers();
         if ($ns !== []) {
-            $this->addInfo('PanelDNS nameservers: ' . implode(', ', $ns));
+            $this->tell(true, 'PanelDNS nameservers: ' . implode(', ', $ns));
         }
 
         // None of the rest may undo the account that was just created.
         if ($this->optionOn('option9') && $this->serviceDomain() !== '') {
-            $this->addInfo('PanelDNS: ' . $this->addServiceDomain($this->serviceDomain()));
+            $this->tell(true, 'PanelDNS: ' . $this->addServiceDomain($this->serviceDomain()));
         }
         if ($this->optionOn('option3')) {
             $problem = $this->sendWelcomeEmail();
             if ($problem !== null) {
-                $this->addInfo('PanelDNS: the welcome email was NOT sent: ' . $problem);
+                $this->tell(true, 'PanelDNS: the welcome email was NOT sent: ' . $problem);
             }
         }
 
-        $this->addInfo("PanelDNS: sub-client #{$newId} created.");
+        $this->tell(true, "PanelDNS: sub-client #{$newId} created.");
         return true;
     }
 
@@ -469,7 +493,7 @@ class paneldns extends HostingModule
             if (!$resp['ok']) {
                 return $this->staffError("could not suspend sub-client #{$id}", $resp);
             }
-            $this->addInfo("PanelDNS: sub-client #{$id} suspended.");
+            $this->tell(true, "PanelDNS: sub-client #{$id} suspended.");
             return true;
         });
     }
@@ -488,7 +512,7 @@ class paneldns extends HostingModule
             }
             // GRACE-01: a live service has no deletion date.
             $this->setDetail(self::FIELD_DELETE_ON, '');
-            $this->addInfo("PanelDNS: sub-client #{$id} unsuspended.");
+            $this->tell(true, "PanelDNS: sub-client #{$id} unsuspended.");
             return true;
         });
     }
@@ -508,7 +532,7 @@ class paneldns extends HostingModule
         return $this->run('Terminate', function (): bool {
             $id = $this->subClientId();
             if ($id <= 0) {
-                $this->addInfo('PanelDNS: this service has no Sub-client ID, so nothing was deleted. If it was set up with'
+                $this->tell(true, 'PanelDNS: this service has no Sub-client ID, so nothing was deleted. If it was set up with'
                     . ' module 2.5.3 or older, check its fields: see "Upgrading" for 2.6.0 in CHANGELOG.md.');
                 return true;
             }
@@ -516,7 +540,7 @@ class paneldns extends HostingModule
             $others = $this->liveServicesUsing($id, $this->serviceId());
             if ($others !== null && $others !== []) {
                 $this->setDetail(self::FIELD_DELETE_ON, '');
-                $this->addInfo("PanelDNS: sub-client #{$id} was kept as it is, because service #" . implode(', #', $others) . ' uses it too.');
+                $this->tell(true, "PanelDNS: sub-client #{$id} was kept as it is, because service #" . implode(', #', $others) . ' uses it too.');
                 return true;
             }
 
@@ -531,8 +555,8 @@ class paneldns extends HostingModule
                 }
                 $date = $graceDays > 0 ? date('Y-m-d', strtotime("+{$graceDays} days")) : '';
                 $this->setDetail(self::FIELD_DELETE_ON, $date);
-                $this->addInfo($graceDays > 0
-                    ? "PanelDNS: sub-client #{$id} suspended. It can be deleted from {$date}: press Process Grace Expiry then, or delete it in PanelDNS."
+                $this->tell(true, $graceDays > 0
+                    ? "PanelDNS: sub-client #{$id} suspended. It can be deleted from {$date}: by HostBill's daily task, with Process Grace Expiry, or in PanelDNS."
                     : "PanelDNS: sub-client #{$id} was suspended, NOT deleted: the module could not check whether another service"
                         . ' uses it. If none does, delete it in PanelDNS.');
                 return true;
@@ -546,7 +570,7 @@ class paneldns extends HostingModule
                 return $this->staffError("could not delete sub-client #{$id}", $resp);
             }
             $this->forgetAccount();
-            $this->addInfo("PanelDNS: sub-client #{$id} deleted." . ($resp['warning'] !== null ? ' ' . self::plain($resp['warning']) : ''));
+            $this->tell(true, "PanelDNS: sub-client #{$id} deleted." . ($resp['warning'] !== null ? ' ' . self::plain($resp['warning']) : ''));
             return true;
         });
     }
@@ -558,7 +582,7 @@ class paneldns extends HostingModule
             return $this->staffFail("PanelDNS did not find sub-client #{$id}, but this API token only sees selected domains, so that proves nothing. Nothing was deleted.");
         }
         $this->forgetAccount();
-        $this->addInfo("PanelDNS: sub-client #{$id} does not exist any more, so there was nothing to delete. If you have"
+        $this->tell(true, "PanelDNS: sub-client #{$id} does not exist any more, so there was nothing to delete. If you have"
             . ' switched to another PanelDNS account since, delete it in the old one.');
         return true;
     }
@@ -590,7 +614,7 @@ class paneldns extends HostingModule
             if (!$resp['ok']) {
                 return $this->staffError("could not change the limits of sub-client #{$id}", $resp);
             }
-            $this->addInfo("PanelDNS: sub-client #{$id} updated (domains: {$limits['zone_limit']}, records per domain: {$limits['max_records']}; 0 = no own limit).");
+            $this->tell(true, "PanelDNS: sub-client #{$id} updated (domains: {$limits['zone_limit']}, records per domain: {$limits['max_records']}; 0 = no own limit).");
             return true;
         });
     }
@@ -613,9 +637,16 @@ class paneldns extends HostingModule
         }
     }
 
+    /** Show a message to staff the way HostBill documents, and keep it for the staff page. */
+    private function tell(bool $ok, string $message): void
+    {
+        $this->told[] = ['ok' => $ok, 'text' => $message];
+        $ok ? $this->addInfo($message) : $this->addError($message);
+    }
+
     private function staffFail(string $message): bool
     {
-        $this->addError('PanelDNS: ' . $message);
+        $this->tell(false, 'PanelDNS: ' . $message);
         return false;
     }
 
@@ -670,7 +701,7 @@ class paneldns extends HostingModule
     public function moveOldFields(): bool
     {
         if (!$this->hasOldFields()) {
-            $this->addInfo('PanelDNS: this service has no fields to move.');
+            $this->tell(true, 'PanelDNS: this service has no fields to move.');
             return true;
         }
         $id   = $this->detail('option1');
@@ -682,7 +713,7 @@ class paneldns extends HostingModule
         foreach (['option1', 'option2', 'option3'] as $field) {
             $this->setDetail($field, '');
         }
-        $this->addInfo("PanelDNS: the fields were moved. Reload this service and check them: PanelDNS Sub-client ID {$id}, "
+        $this->tell(true, "PanelDNS: the fields were moved. Reload this service and check them: PanelDNS Sub-client ID {$id}, "
             . "Zone Limit Override {$zones}" . ($date !== '' ? ", Deletion Date {$date}" : '') . '. If they were not saved, enter them by hand.');
         return true;
     }
@@ -700,7 +731,7 @@ class paneldns extends HostingModule
             if ($problem !== null) {
                 return $this->staffFail('the welcome email was not sent: ' . $problem);
             }
-            $this->addInfo('PanelDNS: the welcome email was handed to the mail server for '
+            $this->tell(true, 'PanelDNS: the welcome email was handed to the mail server for '
                 . self::plain((string) ($this->client_data['email'] ?? '')) . '.');
             return true;
         });
@@ -718,7 +749,7 @@ class paneldns extends HostingModule
             if (!$resp['ok']) {
                 return $this->staffError("could not read sub-client #{$id}", $resp);
             }
-            $this->addInfo("PanelDNS: sub-client #{$id} is " . self::plain((string) ($resp['data']['sub_client']['status'] ?? 'unknown'))
+            $this->tell(true, "PanelDNS: sub-client #{$id} is " . self::plain((string) ($resp['data']['sub_client']['status'] ?? 'unknown'))
                 . ', with ' . (int) ($resp['data']['usage']['zones'] ?? 0) . ' domains and '
                 . (int) ($resp['data']['usage']['records'] ?? 0) . ' records.');
             return true;
@@ -744,7 +775,7 @@ class paneldns extends HostingModule
      *
      * @return array<int, array{id:int, client_id:int, server_id:int, status:string, domain:string, terminated:string, fields:?array, raw:string}>|null
      */
-    private function serviceRows(int $onlyId = 0): ?array
+    private function serviceRows(int $onlyId = 0, int $clientId = 0): ?array
     {
         $db = $this->db();
         if ($db === null) {
@@ -756,8 +787,8 @@ class paneldns extends HostingModule
             do {
                 $query = $db->prepare($onlyId > 0
                     ? 'SELECT * FROM hb_accounts WHERE id = ?'
-                    : 'SELECT * FROM hb_accounts WHERE id > ? ORDER BY id LIMIT 500');
-                if (!$query || !$query->execute([$onlyId > 0 ? $onlyId : $last])) {
+                    : 'SELECT * FROM hb_accounts WHERE id > ?' . ($clientId > 0 ? ' AND client_id = ?' : '') . ' ORDER BY id LIMIT 500');
+                if (!$query || !$query->execute($onlyId > 0 ? [$onlyId] : ($clientId > 0 ? [$last, $clientId] : [$last]))) {
                     return null;
                 }
                 $page = $query->fetchAll(\PDO::FETCH_ASSOC);
@@ -859,8 +890,9 @@ class paneldns extends HostingModule
     /**
      * Save fields of ANOTHER service than the one HostBill loaded. True only when saved.
      *
-     * HostBill's public documentation shows no way to do that, so this saves nothing and
-     * says so. TO CONNECT: the developer guide's method for changing an account's details.
+     * NOT CONNECTED: HostBill documents editAccountDetails
+     * (https://api2.hostbillapp.com/accounts/editAccountDetails.html, 2025), but its fields do
+     * not include a module's own ones, so this saves nothing and says so.
      */
     protected function saveServiceFields(int $serviceId, array $changes): bool
     {
@@ -870,14 +902,196 @@ class paneldns extends HostingModule
     /**
      * The product settings, order choices and client of ANOTHER service, or null.
      *
-     * Not in HostBill's public documentation either. TO CONNECT: how a module reads another
-     * account's product options, account_config and client.
+     * NOT CONNECTED on purpose: forService() could give them, but Bulk Sync must not set up an
+     * account whose ID it cannot save; see saveServiceFields().
      *
      * @return array{options: array, account_config: mixed, client: array}|null
      */
     protected function serviceContext(array $row): ?array
     {
         return null;
+    }
+
+    // ── HostBill's own API, servers and services ──────────────────────────────
+
+    /** API-INT-01: HostBill's API inside HostBill, or null: https://api2.hostbillapp.com/local.html (2025). */
+    protected function hostbillApi(): ?object
+    {
+        return class_exists('ApiWrapper') ? new \ApiWrapper() : null;
+    }
+
+    /** What this HostBill does not offer the module, and what stops working. @return string[] */
+    private function missingInHostBill(): array
+    {
+        $missing = [];
+        if (!class_exists('ApiWrapper')) {
+            $missing[] = 'this HostBill does not let modules use its API, so the staff panel, the daily task, events and the check of a client\'s own domains do not work.';
+        }
+        if (!self::hasEvents()) {
+            $missing[] = 'this HostBill does not send events to the module, so new and expired domains and changed client names are not passed on.';
+        }
+        return $missing;
+    }
+
+    /**
+     * API-INT-01: one call to it. Null when this HostBill does not have it, or it did not
+     * answer `success`. Never logs the answer: some contain passwords.
+     */
+    private function hostbill(string $call, array $params): ?array
+    {
+        try {
+            $api = $this->hostbillApi();
+            if ($api === null || !is_callable([$api, $call])) {
+                $this->staffLog("HostBill's {$call} is not available to modules here");
+                return null;
+            }
+            $answer = $api->$call($params);
+            if (is_array($answer) && !empty($answer['success'])) {
+                return $answer;
+            }
+            $this->staffLog("HostBill's {$call} gave no usable answer");
+        } catch (\Throwable $e) {
+            $this->staffLog("HostBill's {$call} failed: " . get_class($e));
+        }
+        return null;
+    }
+
+    /**
+     * SERVERS-01: the IDs of the HostBill servers (Apps) that use this module, or null when they
+     * cannot be read. Tables as in HostBill's own instructions
+     * (https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/4228874241, 2026).
+     *
+     * @return int[]|null
+     */
+    protected function ownServers(): ?array
+    {
+        try {
+            $query = $this->db()?->prepare('SELECT s.id FROM hb_servers s JOIN hb_modules_configuration m ON s.default_module = m.id WHERE m.filename = ?');
+            if (!$query || !$query->execute(['class.paneldns.php'])) {
+                return null;
+            }
+            return array_values(array_filter(array_map('intval', $query->fetchAll(\PDO::FETCH_COLUMN))));
+        } catch (\Throwable $e) {
+            $this->staffLog('hb_servers could not be read: ' . get_class($e));
+            return null;
+        }
+    }
+
+    /** A module object with nothing of any service in it, connected to a server of HostBill. */
+    private function forServer(int $serverId): self
+    {
+        $module   = clone $this;
+        $defaults = (new \ReflectionClass(self::class))->getDefaultProperties();
+        $module->details         = $defaults['details'];
+        $module->options         = $defaults['options'];
+        $module->client_data     = [];
+        $module->account_config  = [];
+        $module->account_details = ['server_id' => $serverId];
+        $module->api             = null;
+        $module->connectProblem  = null;
+        $module->told            = [];
+        $module->typed           = [];
+        $module->connectToServer();
+        return $module;
+    }
+
+    /**
+     * CONNECT-02: connect() with the settings of the service's server, when HostBill has not
+     * called it (https://api2.hostbillapp.com/apps/getServerDetails.html, 2025).
+     */
+    private function connectToServer(): void
+    {
+        $id = (int) ($this->account_details['server_id'] ?? 0);
+        if ($this->api !== null || $this->connectProblem !== null || $id <= 0) {
+            return;
+        }
+        $server = $this->hostbill('getServerDetails', ['id' => $id])['server'] ?? null;
+        if (is_array($server) && (int) ($server['id'] ?? 0) === $id) {
+            $this->connect($server);
+        } else {
+            $this->connectProblem = 'HostBill did not give the settings of the server.';
+        }
+    }
+
+    /**
+     * SERVICE-LOAD-01: this module, loaded for one service of its own, or null when HostBill
+     * does not give all of it. For events and the staff page, where HostBill loads no service.
+     * https://api2.hostbillapp.com/accounts/getAccountDetails.html (2025)
+     */
+    public function forService(int $serviceId): ?self
+    {
+        try {
+            $account = $serviceId > 0 ? ($this->hostbill('getAccountDetails', ['id' => $serviceId])['details'] ?? null) : null;
+            if (!is_array($account) || (int) ($account['id'] ?? 0) !== $serviceId || (int) ($account['client_id'] ?? 0) <= 0
+                || !in_array((int) ($account['server_id'] ?? 0), $this->ownServers() ?? [], true)) {
+                return null;
+            }
+            $fields  = self::readFields($account['extra_details'] ?? null);
+            $options = is_array($account['options'] ?? null) ? $account['options'] : [];
+            if ($fields === null || !array_key_exists('option1', $options)) {
+                return null;
+            }
+            // Not needed after Create, so not kept.
+            unset($account['password'], $account['rootpassword']);
+
+            $module = $this->forServer((int) $account['server_id']);
+            $module->account_details = $account;
+            foreach (array_intersect_key($fields, $module->details) as $key => $value) {
+                $module->details[$key]['value'] = $value;
+            }
+            foreach (array_intersect_key($options, $module->options) as $key => $value) {
+                $module->options[$key]['value'] = is_array($value) ? ($value['value'] ?? '') : $value;
+            }
+            $module->client_data = ['id' => (int) $account['client_id']];
+            return $module;
+        } catch (\Throwable $e) {
+            $this->staffLog("service #{$serviceId} could not be loaded: " . get_class($e) . ' at line ' . $e->getLine());
+            return null;
+        }
+    }
+
+    /** The client of a service from forService(), for its email address. */
+    private function loadClient(): void
+    {
+        $id     = $this->clientId();
+        $client = $id > 0 ? ($this->hostbill('getClientDetails', ['id' => $id])['client'] ?? null) : null;
+        if (is_array($client) && (int) ($client['id'] ?? 0) === $id) {
+            unset($client['password'], $client['cardnum'], $client['expdate']);
+            $this->client_data = $client;
+        }
+    }
+
+    // ── The staff page ────────────────────────────────────────────────────────
+
+    /** STAFF-01: action => [label, what it does]. Move Old Fields is not here: it cannot save. */
+    const STAFF_ACTIONS = [
+        'resync'  => ['Resync Status', 'Read this account from PanelDNS again.'],
+        'welcome' => ['Resend Welcome Email', 'Send it to this client again.'],
+        'bulk'    => ['Bulk Sync', 'List the services on this server that have no PanelDNS account.'],
+        'grace'   => ['Process Grace Expiry', 'Delete the accounts on this server whose deletion date has come, with their domains.'],
+    ];
+
+    /**
+     * STAFF-01: run one action on a service from forService(). Never fails.
+     *
+     * @return list<array{ok:bool, text:string}> what to show, as plain text
+     */
+    public function staffAction(string $action): array
+    {
+        $this->told = [];
+        if ($action === 'welcome') {
+            $this->loadClient();
+        }
+        match ($action) {
+            'resync'  => $this->resyncStatus(),
+            'welcome' => $this->resendWelcome(),
+            'bulk'    => $this->bulkSync(),
+            'grace'   => $this->processGraceExpiry(),
+            default   => null,
+        };
+        // plain() made them HTML; the page escapes text itself.
+        return array_map(static fn (array $m): array =>
+            ['ok' => $m['ok'], 'text' => html_entity_decode($m['text'], ENT_QUOTES | ENT_HTML5, 'UTF-8')], $this->told);
     }
 
     /**
@@ -925,7 +1139,7 @@ class paneldns extends HostingModule
                     continue;
                 }
                 if ($err = PanelDnsLicenceCheckHb::gateOrError($this->api, PanelDnsLicenceCheckHb::REQUIRED_MODULE_RESELLER)) {
-                    $this->addError(self::plain($err));
+                    $this->tell(false, self::plain($err));
                     return false;
                 }
 
@@ -950,7 +1164,7 @@ class paneldns extends HostingModule
                 }
             }
 
-            $this->addInfo("PanelDNS Bulk Sync: {$found} service(s) without a PanelDNS account; {$created} set up, "
+            $this->tell(true, "PanelDNS Bulk Sync: {$found} service(s) without a PanelDNS account; {$created} set up, "
                 . count($byHand) . ' for you to do by hand. No service is ever linked to an existing account automatically.');
             if ($byHand !== []) {
                 $lines = [];
@@ -958,7 +1172,7 @@ class paneldns extends HostingModule
                     $lines[] = "service #{$id}: {$todo}";
                 }
                 $more = count($byHand) - count($lines);
-                $this->addInfo('PanelDNS Bulk Sync, by hand: ' . implode('; ', $lines) . ($more > 0 ? "; and {$more} more" : '') . '.');
+                $this->tell(true, 'PanelDNS Bulk Sync, by hand: ' . implode('; ', $lines) . ($more > 0 ? "; and {$more} more" : '') . '.');
             }
             return true;
         });
@@ -972,9 +1186,9 @@ class paneldns extends HostingModule
             if ($result === null) {
                 return $this->staffFail('HostBill\'s services or PanelDNS\'s accounts could not be read, so nothing was deleted.');
             }
-            $this->addInfo("PanelDNS Grace Expiry: {$result['due']} due, {$result['deleted']} deleted, {$result['kept']} kept.");
+            $this->tell(true, "PanelDNS Grace Expiry: {$result['due']} due, {$result['deleted']} deleted, {$result['kept']} kept.");
             if ($result['notes'] !== []) {
-                $this->addInfo('PanelDNS Grace Expiry: ' . implode(' ', array_slice($result['notes'], 0, 30)));
+                $this->tell(true, 'PanelDNS Grace Expiry: ' . implode(' ', array_slice($result['notes'], 0, 30)));
             }
             return true;
         });
@@ -1136,8 +1350,7 @@ class paneldns extends HostingModule
      * DAILY-01: everything that has to happen once a day for one server: delete accounts
      * whose grace period is over, compare statuses, and look at the API token.
      *
-     * Returns the lines to show or log. TO CONNECT: HostBill's way to run a module's daily
-     * task, with connect() called and server_id in $this->account_details.
+     * Returns the lines to show or log. See dailyReport().
      *
      * @return string[]
      */
@@ -1166,7 +1379,121 @@ class paneldns extends HostingModule
         return array_merge($lines, $setup['problems'], array_map('ucfirst', $setup['notes']));
     }
 
+    /**
+     * CRON-01: dailyJob() for each of this module's servers, as text. HostBill's daily task calls
+     * it through cron/class.paneldns_controller.php and emails the text to staff. Never fails.
+     */
+    public function dailyReport(): string
+    {
+        $servers = $this->ownServers();
+        if ($servers === null) {
+            return 'PanelDNS: the servers that use this module could not be read, so nothing was done.';
+        }
+        $report = [];
+        foreach ($servers as $id) {
+            try {
+                $lines = $this->forServer($id)->dailyJob();
+            } catch (\Throwable $e) {
+                $this->staffLog("the daily task for server #{$id} stopped: " . get_class($e) . ' at line ' . $e->getLine());
+                $lines = ['Something unexpected went wrong. The server\'s PHP error log says where.'];
+            }
+            $report[] = "PanelDNS, server #{$id}:\n" . implode("\n", array_map([self::class, 'plain'], $lines));
+        }
+        return $report === [] ? 'PanelDNS: no server uses this module.' : implode("\n\n", $report);
+    }
+
     // ── Domains and clients ───────────────────────────────────────────────────
+
+    /** EVENTS-01: does HostBill send this module events? See the top of the class. */
+    public static function hasEvents(): bool
+    {
+        return is_subclass_of(self::class, 'Observer');
+    }
+
+    // The names and what they are given: https://hooks.hostbillapp.com/domains/ and
+    // https://hooks.hostbillapp.com/clients/after_clientedit.html (2023). There is no public
+    // event before a domain is deleted, and afterwards its client may be unknown: then nothing
+    // is removed.
+    public function after_domainregister($details) { $this->domainEvent($details, true); }
+    public function after_domaintransfer($details) { $this->domainEvent($details, true); }
+    public function after_domainexpire($details) { $this->domainEvent($details, false); }
+    public function after_domaindelete($details) { $this->domainEvent($details, false); }
+
+    /**
+     * EVENTS-01: a domain came or went. The event names only the domain, so HostBill is asked
+     * whose it is (https://api2.hostbillapp.com/domains/getDomainDetails.html, 2025). Must
+     * never fail: it runs inside HostBill's own work.
+     */
+    private function domainEvent($event, bool $ready): void
+    {
+        try {
+            $id     = is_array($event) && is_scalar($event['id'] ?? null) ? (int) $event['id'] : 0;
+            $name   = is_array($event) && is_scalar($event['name'] ?? null) ? self::cleanDomain((string) $event['name']) : null;
+            $domain = $id > 0 && $name !== null ? ($this->hostbill('getDomainDetails', ['id' => $id])['details'] ?? null) : null;
+            if (!is_array($domain) || (int) ($domain['id'] ?? 0) !== $id || self::cleanDomain((string) ($domain['name'] ?? '')) !== $name) {
+                $this->staffLog(($name ?? 'a domain') . ': HostBill did not say whose it is, so its DNS was not changed');
+                return;
+            }
+            $clientId = (int) ($domain['client_id'] ?? 0);
+            foreach ($this->servicesOf($clientId, ['Active']) as $service) {
+                if (!$ready) {
+                    $service->domainGone($name, $clientId);
+                    continue;
+                }
+                $done = $service->domainReady($name, $clientId);
+                if ($done !== null) {
+                    // One service only: PanelDNS holds each domain once.
+                    $this->staffLog('service #' . $service->serviceId() . ": {$done}");
+                    return;
+                }
+            }
+        } catch (\Throwable $e) {
+            $this->staffLog('a domain event stopped: ' . get_class($e) . ' at line ' . $e->getLine());
+        }
+    }
+
+    /** EVENTS-01: a client's details changed. Must never fail either. */
+    public function after_clientedit($details)
+    {
+        try {
+            $new      = is_array($details) && is_array($details['new'] ?? null) ? $details['new'] : [];
+            $previous = is_array($details) && is_array($details['previous'] ?? null) ? $details['previous'] : [];
+            if (self::clientName($new) === self::clientName($previous)) {
+                return;
+            }
+            foreach ($this->servicesOf((int) ($new['id'] ?? 0), ['Active', 'Suspended']) as $service) {
+                $service->clientChanged($new);
+            }
+        } catch (\Throwable $e) {
+            $this->staffLog('a client event stopped: ' . get_class($e) . ' at line ' . $e->getLine());
+        }
+    }
+
+    /**
+     * This module, loaded for each of a client's services that have a PanelDNS account.
+     *
+     * @return \Generator<self>
+     */
+    private function servicesOf(int $clientId, array $statuses): \Generator
+    {
+        $rows    = $clientId > 0 ? $this->serviceRows(0, $clientId) : [];
+        $servers = $rows === [] ? [] : $this->ownServers();
+        if ($rows === null || $servers === null) {
+            $this->staffLog("the services of client #{$clientId} could not be read, so nothing was changed in DNS");
+            return;
+        }
+        foreach ($rows as $id => $row) {
+            if ($row['client_id'] === $clientId && in_array($row['server_id'], $servers, true) && in_array($row['status'], $statuses, true)
+                && (int) ($row['fields'][self::FIELD_SUB_CLIENT] ?? 0) > 0) {
+                $service = $this->forService($id);
+                if ($service === null) {
+                    $this->staffLog("service #{$id} could not be loaded, so nothing was changed in its DNS");
+                } else {
+                    yield $service;
+                }
+            }
+        }
+    }
 
     /**
      * DOMAIN-01: add the domain on the service itself, at Create. Returns what happened.
@@ -1211,10 +1538,7 @@ class paneldns extends HostingModule
      * A domain of client $clientId was registered or its transfer finished: add it, when the
      * product says so. Returns what happened, or null for nothing.
      *
-     * TO CONNECT: HostBill's after_domainregister and after_domaintransfer hooks give the
-     * domain's `id` and `name` (https://hooks.hostbillapp.com/domains/after_domainregister.html).
-     * The hook has to find the domain's client and that client's DNS service, and load this
-     * module for it.
+     * Called by domainEvent().
      */
     public function domainReady(string $domain, int $clientId): ?string
     {
@@ -1228,9 +1552,7 @@ class paneldns extends HostingModule
     /**
      * A domain of client $clientId expired, or was cancelled or deleted: remove it from DNS,
      * when the product says so. True when it is gone. Kept when the client still has it as an
-     * active domain, or when that cannot be checked.
-     *
-     * TO CONNECT: after_domainexpire, after_domaindelete and the like, as for domainReady().
+     * active domain, or when that cannot be checked. Called by domainEvent().
      */
     public function domainGone(string $domain, int $clientId): bool
     {
@@ -1399,15 +1721,38 @@ class paneldns extends HostingModule
         return strlen($name) <= 253 && preg_match('/^[a-z0-9]([a-z0-9_-]|\.[a-z0-9_])*$/D', $name) === 1 ? $name : null;
     }
 
+    /** API-INT-01: more pages than this are not read; the list then counts as unreadable. */
+    const CLIENT_DOMAIN_PAGES = 100;
+
     /**
-     * The client's domains, as rows of HostBill's getClientDomains, or null when they cannot
-     * be read. https://api2.hostbillapp.com/ documents the call and that modules may use API
-     * calls internally, but not how, so this reads nothing. TO CONNECT: that call, every page.
+     * All of the client's domains, as rows of HostBill's getClientDomains, or null when they
+     * cannot all be read. https://api2.hostbillapp.com/clients/getClientDomains.html; pages
+     * count from 0: https://api2.hostbillapp.com/remote.html (both 2025).
      *
      * @return list<array<string,mixed>>|null
      */
     protected function clientDomainRows(int $clientId): ?array
     {
+        $rows = [];
+        for ($page = 0; $page < self::CLIENT_DOMAIN_PAGES; $page++) {
+            $answer = $this->hostbill('getClientDomains', ['id' => $clientId, 'page' => $page]);
+            if ($answer === null || !is_array($answer['domains'] ?? null)) {
+                return null;
+            }
+            $before = count($rows);
+            foreach ($answer['domains'] as $row) {
+                if (!is_array($row) || (int) ($row['id'] ?? 0) <= 0) {
+                    return null;
+                }
+                $rows[(int) $row['id']] = $row;
+            }
+            $pages = $answer['sorter']['totalpages'] ?? null;
+            if (is_numeric($pages) ? $page + 1 >= (int) $pages : count($rows) === $before) {
+                // Without page numbers, a page that brings nothing new is the end.
+                $total = $answer['sorter']['sorterrecords'] ?? null;
+                return !is_numeric($total) || (int) $total === count($rows) ? array_values($rows) : null;
+            }
+        }
         return null;
     }
 
@@ -1449,10 +1794,7 @@ class paneldns extends HostingModule
     /**
      * CLIENT-SYNC-01: the client's details changed; send the new name to PanelDNS. The email
      * is never sent: it is the sub-client's login, and HostBill does not verify it.
-     *
-     * TO CONNECT: HostBill's after_clientedit hook gives `new` with id, firstname, lastname,
-     * companyname and email (https://hooks.hostbillapp.com/clients/after_clientedit.html).
-     * The hook has to load this module for each of the client's DNS services.
+     * Called by after_clientedit().
      */
     public function clientChanged(array $new): bool
     {
@@ -1534,9 +1876,8 @@ class paneldns extends HostingModule
     }
 
     /**
-     * What staff should see about this service, label => text (not escaped).
-     *
-     * TO CONNECT: how a module adds a panel to the account page.
+     * What staff should see about this service, label => text (not escaped). Shown on the
+     * account page by admin/class.paneldns_controller.php.
      *
      * @return array<string, string>
      */
@@ -1576,6 +1917,9 @@ class paneldns extends HostingModule
             }
             $more = (int) ($list['meta']['total'] ?? 0) - count($names);
             $rows['Domain names'] = implode(', ', $names) . ($more > 0 ? " and {$more} more" : '');
+        }
+        if ($this->missingInHostBill() !== []) {
+            $rows['Not available'] = implode('; ', $this->missingInHostBill());
         }
         $rows['Module version'] = (string) $this->version;
         return $rows;
@@ -1623,8 +1967,10 @@ class paneldns extends HostingModule
     }
 
     /**
-     * Send the browser to PanelDNS. NOT CONFIRMED as something HostBill calls. TO CONNECT:
-     * HostBill's own name for a module's login button; the work is in loginUrl().
+     * Send the browser to PanelDNS. NOT CONFIRMED as something HostBill calls: accountModuleSSO
+     * (https://api2.hostbillapp.com/accounts/accountModuleSSO.html, 2025) starts a module's
+     * login, but the name of the module's method is in no public document. Customers use the link
+     * on the DNS page instead.
      */
     public function ssoLogin(): void
     {
@@ -1640,8 +1986,8 @@ class paneldns extends HostingModule
     // ── Customer pages ────────────────────────────────────────────────────────
 
     /**
-     * The customer's DNS manager. NOT CONFIRMED: `clientArea` is in no public HostBill
-     * document; the work is in customerPage().
+     * The customer's DNS manager. HostBill shows it through widgets/dns_manager; that it calls
+     * a method with this name by itself is NOT CONFIRMED. The work is in customerPage().
      */
     public function clientArea(): string
     {
@@ -1654,8 +2000,8 @@ class paneldns extends HostingModule
      * Pages are chosen by `pdns` in $get; changes are sent as `pdns_action` in $post, with a
      * form token. Everything from the customer or PanelDNS is escaped.
      *
-     * TO CONNECT: HostBill's way to show a module's page in the client area, which must make
-     * sure that the service belongs to the customer who is signed in.
+     * WIDGET-01: HostBill loads the module for the service the signed-in customer opened. No
+     * service number is ever read from the request here.
      */
     public function customerPage(array $get, array $post, string $uri = '/'): string
     {
@@ -1664,11 +2010,16 @@ class paneldns extends HostingModule
         $this->uri   = $uri;
         $this->typed = [];
 
+        $this->connectToServer();
         if (!$this->api) {
             $this->staffLog('customer page for service #' . $this->serviceId() . ': ' . ($this->connectProblem ?? 'no connection'));
             return $this->notice('danger', self::MSG_SERVER_ERROR);
         }
         if ($this->subClientId() <= 0) {
+            if ($this->serviceId() <= 0) {
+                $this->staffLog('customer page: HostBill gave the module no service');
+                return $this->notice('danger', self::MSG_SERVER_ERROR);
+            }
             return $this->notice('info', 'Your DNS service is being set up. Please check back shortly, or contact support.');
         }
         // RATE-01: 60 requests a minute per service and session.
@@ -3050,12 +3401,25 @@ class paneldns extends HostingModule
     }
 
     /**
-     * Send one plain-text email with PHP's mail(). True means the mail server accepted it.
-     *
-     * HostBill's public documentation shows no way for a module to send mail through HostBill.
-     * TO CONNECT: that way, so the email uses HostBill's sender, template and log.
+     * MAIL-01: send one plain-text email through HostBill
+     * (https://api2.hostbillapp.com/misc/sendMessage.html, 2025), or with PHP's mail() when this
+     * HostBill cannot. True means it was accepted. Never sends twice: once HostBill has been
+     * asked, its answer counts.
      */
     protected function sendMail(string $to, string $subject, string $text): bool
+    {
+        try {
+            $api = $this->hostbillApi();
+        } catch (\Throwable $e) {
+            $api = null;
+        }
+        if ($api !== null && is_callable([$api, 'sendMessage'])) {
+            return !empty($this->hostbill('sendMessage', ['to' => $to, 'subject' => $subject, 'body' => $text])['sent']);
+        }
+        return $this->sendPhpMail($to, $subject, $text);
+    }
+
+    protected function sendPhpMail(string $to, string $subject, string $text): bool
     {
         return function_exists('mail') && @mail(
             $to,

@@ -13,19 +13,56 @@ limits.
 
 ## What is confirmed, and what is not
 
-HostBill's developer guide is not public. The module is built from HostBill's
-[public pages](https://hostbill.atlassian.net/wiki/spaces/DOCS) and
-[sample modules](https://github.com/HostBill-zz/oop_devkit), and tested without a HostBill.
+**This version has not been run inside a real HostBill yet.** HostBill's current developer guide
+is not public. The module is connected the way HostBill's public pages, its
+[sample modules](https://github.com/HostBill-zz/oop_devkit) and a copy of its older guide
+describe, and is tested without a HostBill.
 
-| Part | State |
-|---|---|
-| Test Connection, Create, Suspend, Unsuspend, Terminate, package change | Uses names HostBill documents |
-| Limits from the order form | HostBill documents the form; the exact form of the values is not public |
-| DNS manager for customers, sign-in button, usage figures | Built and tested; whether HostBill shows them is **not confirmed** |
-| Staff buttons and details panel | Built and tested; whether HostBill shows them is **not confirmed** |
-| Domain and client events, daily run | The work is built and tested; **not connected** to HostBill |
+| Part | Connected | Based on |
+|---|---|---|
+| Test Connection, Create, Suspend, Unsuspend, Terminate, package change | Yes | [Sample modules](https://github.com/HostBill-zz/oop_devkit) (2012) |
+| DNS manager for customers | Yes, as a client function | [Older guide](https://web.archive.org/web/20120611053005/http://dev.hostbillapp.com/dev-kit/provisioning-modules/client-area/) (2012), [Client Functions](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/352845825) (2026) |
+| Staff panel and staff actions | Yes, on the service page | [Older guide](https://web.archive.org/web/20120611052958/http://dev.hostbillapp.com/dev-kit/provisioning-modules/admin-area/) (2012) |
+| Daily task | Yes | [Older guide](https://web.archive.org/web/20120924071205/http://dev.hostbillapp.com/dev-kit/advanced-topics/adding-cron-to-your-modules/) (2012), [Task List](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/491919/Task+List) (2026) |
+| New, transferred, expired and deleted domains; changed client names | Yes | [Hooks](https://hooks.hostbillapp.com/) (2023) |
+| Reading a client's domains | Yes | [API inside HostBill](https://api2.hostbillapp.com/local.html) (2025) |
+| Welcome email through HostBill | Yes | [sendMessage](https://api2.hostbillapp.com/misc/sendMessage.html) (2025) |
+| Limits from the order form | Yes | [Forms](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/377651504/Forms); the exact form of the values is not public |
+| Saving another service's own fields (Bulk Sync, Move Old Fields) | **No** | No public source |
+| A login button outside the DNS manager | **No** | No public source for its name |
+| Buttons next to Create and Suspend | **No** | No public source; the staff panel has them instead |
+| Usage figures in HostBill | **No** | No public source |
 
-Try it on a test HostBill before you sell it.
+If your HostBill does not offer one of the connected parts, the rest keeps working. **Test
+Connection** and the staff panel say what is missing.
+
+### Try this on a test HostBill first
+
+On a copy of your HostBill, use **another PanelDNS account or token** than the live one: the
+daily task can delete accounts.
+
+1. Copy the files, add the App and press **Test Connection**. It should not say that HostBill's
+   API or events are missing.
+2. Order a service and run Create. Reload it: is **PanelDNS Sub-client ID** filled in?
+3. Open the product's **Client Functions**. Is **DNS Manager** listed? Switch it on.
+4. Sign in as the customer and open it. Do you see a page, not HTML code? Add, change and delete a
+   record. If a form comes back without doing anything, HostBill may want its own form token.
+5. Sign in as another customer and open the address of that page. It must not show the first
+   customer's domains.
+6. Open the service as staff. Is there a **PanelDNS** panel, and are HostBill's own fields still
+   there? Try each action. Try it too as staff with fewer rights.
+7. Did the welcome email arrive, and is it in HostBill's email log?
+8. Let the daily tasks run. Does the staff email have a part that starts with "PanelDNS, server"?
+9. Terminate a service with a grace period of 1 day. Is **Deletion Date** saved? Is the account
+   deleted after that day?
+10. Register or transfer a domain for a client with a DNS service. Is it added? Then let it expire,
+    with **Auto-Delete Zone on Domain Expiry** on.
+11. Change a client's name. Does it change in PanelDNS?
+12. Order with a choice of domains or records. Is the limit right in PanelDNS?
+
+To look up in HostBill's developer guide: how a module saves the fields of another service, the
+name of the method for a login button, how to add buttons next to Create, how to report usage,
+and what a module needs to appear in HostBill's own DNS tools.
 
 ## Requirements
 
@@ -56,7 +93,8 @@ offers the **billing** preset, use it. Otherwise choose:
 1. Download the ZIP from the
    [Releases page](https://github.com/hostingsimple/paneldns-hostbill/releases).
 2. Copy its `includes/` folder into your HostBill folder, so that
-   `includes/modules/Hosting/paneldns/class.paneldns.php` exists.
+   `includes/modules/Hosting/paneldns/class.paneldns.php` exists, with the folders `admin`, `cron`,
+   `shared`, `templates` and `widgets` next to it.
 3. In HostBill, go to **Settings → Apps → Add New App**, choose **PanelDNS** and fill in:
 
    | Field | What to enter |
@@ -68,6 +106,8 @@ offers the **billing** preset, use it. Otherwise choose:
 4. Press **Test Connection**. It names what is wrong or missing.
 5. In PanelDNS, choose a **default DNS server**, or enter a DNS Server ID on each product.
    Without one, new domains are saved but do not work.
+6. On each product, open **Client Functions** and switch on **DNS Manager**. Customers do not see
+   it before that. If it is not listed, refresh the list of functions.
 
 ## Product settings
 
@@ -78,8 +118,8 @@ offers the **billing** preset, use it. Otherwise choose:
 | Send Welcome Email | Send it after Create | On |
 | NS1 to NS4 Hostname | Your own nameserver names. Empty = those of your PanelDNS account | |
 | SOA Email | Only fills in `{soa_email}` in the welcome email | |
-| Auto-Create Zone on Domain Order | Add the domain of the order after Create. See "Domains" | On |
-| Auto-Delete Zone on Domain Expiry | Remove a domain that expired. Not connected yet, see above | Off |
+| Auto-Create Zone on Domain Order | Add the domain of the order after Create, and new domains later. See "Domains" | On |
+| Auto-Delete Zone on Domain Expiry | Remove a domain that expired or was deleted. See "Domains" | Off |
 | Termination Grace Period (Days) | Suspend at Terminate and allow deletion after this many days, up to 365 | 0 |
 | DNS Server ID | The PanelDNS server for new domains. Empty = the default in PanelDNS | |
 | Service Name Shown to Customers | Used on customer pages and in the email | DNS Hosting |
@@ -96,8 +136,8 @@ offers the **billing** preset, use it. Otherwise choose:
 `@` is the domain itself. MX and SRV values start with the priority. Up to 20 records.
 
 **The welcome email** can use `{firstname}`, `{lastname}`, `{service}`, `{nameservers}` and
-`{soa_email}`. It is sent with PHP's `mail()`, because HostBill's public pages do not show how a
-module sends mail. If your server cannot do that, switch it off and use a
+`{soa_email}`. It is sent through HostBill, or with PHP's `mail()` when your HostBill does not let
+modules do that. You can also switch it off and use a
 [HostBill message template](https://hostbill.atlassian.net/wiki/spaces/DOCS/pages/491931/Message+templates).
 
 ### Selling more domains or records
@@ -112,12 +152,21 @@ Place a test order and check the limit in PanelDNS before you sell it.
 
 ## Domains
 
-A customer may add only domains that are active in their own HostBill account. HostBill's public
-pages do not show how a module reads that list, so this check always says no for now. To let
-customers add domains, switch on **Allow Domains Not in the Client's Account**. They can then add
-any name that is still free in PanelDNS, including one they do not own.
+A customer may add only domains that are active in their own HostBill account. The same rule holds
+for the domain a customer typed in an order. If the module cannot read the client's domains, the
+answer is no.
 
-The same rule holds for the domain a customer typed in an order.
+With **Allow Domains Not in the Client's Account** on, customers can add any name that is still
+free in PanelDNS, including one they do not own.
+
+When HostBill reports that a domain was registered or transferred, the module adds it to the
+client's active DNS service, if **Auto-Create Zone on Domain Order** is on. When a domain expired or
+was deleted, the module removes it if **Auto-Delete Zone on Domain Expiry** is on and it is no
+longer an active domain of the client. If HostBill no longer knows whose a deleted domain was, the
+module leaves it; delete it in PanelDNS.
+
+When a client's name changes, the new name goes to PanelDNS. The email never does, because it is
+the login.
 
 ## Fields on each service
 
@@ -142,9 +191,9 @@ The same rule holds for the domain a customer typed in an order.
 that no other live service uses the account. If one does, nothing changes. If the check is not
 possible, the account is suspended and a message asks you to delete it in PanelDNS.
 
-**Grace period.** After the deletion date, **Process Grace Expiry** or a daily run deletes the
-account, if the service is still terminated and nothing else uses the account. As neither is
-confirmed in HostBill, look in PanelDNS for suspended accounts from time to time.
+**Grace period.** After the deletion date, HostBill's daily task or **Process Grace Expiry** deletes
+the account and its domains, if the service is still terminated and nothing else uses the account.
+Look in PanelDNS for suspended accounts from time to time.
 
 **Password.** PanelDNS needs 15 characters or more, at most 72 bytes, and refuses passwords from
 known leaks. If the HostBill password does not fit, the account gets a random one and Create says
@@ -161,7 +210,8 @@ Then enter its ID in **PanelDNS Sub-client ID**.
 
 ## Staff actions
 
-Whether HostBill shows these as buttons is not confirmed.
+Open a service in HostBill. The **PanelDNS** panel below the account details shows the account's
+status, domains and records. **PanelDNS actions** opens a page with:
 
 | Action | What it does |
 |---|---|
@@ -169,11 +219,20 @@ Whether HostBill shows these as buttons is not confirmed.
 | Resync Status | Shows the account's status and counts |
 | Bulk Sync | Lists the active and suspended services without an account, and what to do for each |
 | Process Grace Expiry | Deletes accounts whose grace period is over |
-| Move Old Fields | Moves one service's fields from the order of 2.5.3 |
+
+Bulk Sync and Process Grace Expiry work on all services of the same server. Anyone who can open a
+service in HostBill can use the actions.
+
+Services from 2.5.3 or older: the module cannot save moved fields itself, so move them by hand. See
+"Upgrading" for 2.6.0 in the changelog.
+
+**Every day** the module deletes accounts whose grace period is over, compares the status of each
+service with PanelDNS and checks the API token. It changes no status. HostBill emails the result
+to staff with its other daily results.
 
 ## The customer's DNS manager
 
-Whether HostBill shows it is not confirmed. It has:
+Customers open it as **DNS Manager** on their service. It has:
 
 - an overview with the number of domains, records and the nameservers;
 - domains: add, delete, import and export a zone file;
@@ -202,11 +261,15 @@ A suspended customer can look but not change anything.
 git clone https://github.com/hostingsimple/paneldns-hostbill.git
 cd paneldns-hostbill
 php tests/module-test.php   # needs pdo_sqlite, no HostBill
+php tests/hostbill-test.php # what HostBill calls, against classes shaped as its pages describe
 php tests/zip-test.php      # builds the release ZIP; needs bash and zip
 ```
 
 ```
-modules/servers/paneldns/class.paneldns.php   the module
+modules/servers/paneldns/class.paneldns.php   the module, with the events
+modules/servers/paneldns/widgets/dns_manager/ the customer's page
+modules/servers/paneldns/admin/, templates/   the staff panel and actions
+modules/servers/paneldns/cron/                the daily task
 shared/PanelDnsApi.php                        the API client
 shared/LicenceCheck.php                       checks the PanelDNS subscription before Create
 ```

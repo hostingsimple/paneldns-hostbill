@@ -37,7 +37,10 @@ $check('the build step needs nothing else from the workflow', !str_contains($scr
 $work = sys_get_temp_dir() . '/paneldns-zip-' . bin2hex(random_bytes(4));
 mkdir($work);
 try {
-    foreach (['modules/servers/paneldns/class.paneldns.php', 'shared/PanelDnsApi.php', 'shared/LicenceCheck.php'] as $file) {
+    $own = ['class.paneldns.php', 'admin/class.paneldns_controller.php', 'cron/class.paneldns_controller.php', 'templates/account.tpl', 'templates/service.tpl',
+        'widgets/dns_manager/big.png', 'widgets/dns_manager/small.png', 'widgets/dns_manager/widget.dns_manager.php'];
+    $shared = ['shared/LicenceCheck.php', 'shared/PanelDnsApi.php'];
+    foreach (array_merge(array_map(static fn (string $f): string => "modules/servers/paneldns/{$f}", $own), $shared) as $file) {
         @mkdir(dirname("{$work}/{$file}"), 0777, true);
         copy("{$root}/{$file}", "{$work}/{$file}");
     }
@@ -61,8 +64,17 @@ try {
         }
         sort($entries);
         $module = 'paneldns-hostbill/includes/modules/Hosting/paneldns';
-        $check('it holds the three module files and nothing else', $entries
-            === ["{$module}/class.paneldns.php", "{$module}/shared/LicenceCheck.php", "{$module}/shared/PanelDnsApi.php"], implode(', ', $entries));
+        $wanted = array_map(static fn (string $f): string => "{$module}/{$f}", array_merge($own, $shared));
+        sort($wanted);
+        $check('it holds the module\'s files and nothing else', $entries === $wanted, implode(', ', $entries));
+        // The list above has to be complete, or a new file would be missing from both.
+        $here = [];
+        foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("{$root}/modules/servers/paneldns", FilesystemIterator::SKIP_DOTS)) as $item) {
+            $here[] = str_replace('\\', '/', substr($item->getPathname(), strlen("{$root}/modules/servers/paneldns/")));
+        }
+        sort($here);
+        sort($own);
+        $check('and that is every file of the module', $here === $own, implode(', ', array_merge(array_diff($here, $own), array_diff($own, $here))));
 
         // The module has to load from where the ZIP puts it.
         $zip->extractTo("{$work}/hostbill");
@@ -71,6 +83,13 @@ try {
         $out = [];
         exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg("{$work}/load.php"), $out, $exit);
         $check('the module loads from it, with its version', $exit === 0 && trim((string) end($out)) === "{$version} {$version} 86400", implode(' ', $out));
+        foreach (['admin/class.paneldns_controller.php' => 'paneldns_controller', 'cron/class.paneldns_controller.php' => 'paneldns_controller',
+            'widgets/dns_manager/widget.dns_manager.php' => 'widget_dns_manager'] as $file => $class) {
+            file_put_contents("{$work}/load.php", "<?php class HBController {} class HostingWidget {} require '{$work}/hostbill/{$module}/{$file}'; echo get_class(new {$class}());");
+            $out = [];
+            exec(escapeshellarg(PHP_BINARY) . ' ' . escapeshellarg("{$work}/load.php"), $out, $exit);
+            $check("so does {$file}", $exit === 0 && trim((string) end($out)) === $class, implode(' ', $out));
+        }
     }
 } finally {
     $items = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($work, FilesystemIterator::SKIP_DOTS), RecursiveIteratorIterator::CHILD_FIRST);
