@@ -1,5 +1,49 @@
 # Changelog
 
+## v2.7.0 — 2026-12-25
+
+Connects the parts that 2.6.0 had built but not connected. Each uses a name or format from a
+HostBill page, sample or older guide; the sources are in README.md. **Nobody has run this version
+inside a real HostBill yet**: README.md has a list to go through on a test copy.
+
+### Upgrading
+
+Coming from 2.5.3 or older, read "Upgrading" for 2.6.0 below first.
+
+1. Copy **all** new files, including the folders `admin`, `cron`, `templates` and `widgets`.
+2. On each product, open **Client Functions** and switch on **DNS Manager**.
+3. Look at your terminated services before the first daily task: accounts whose Deletion Date has
+   passed, and that nothing else uses, are now deleted by it.
+4. A test copy of your HostBill needs its own PanelDNS account or token.
+
+### Added
+
+- **DNS manager as a client function (WIDGET-01).** Customers open it on their service.
+- **Staff panel and actions (STAFF-01).** The service page shows the account, and a link to Resync
+  Status, Resend Welcome Email, Bulk Sync and Process Grace Expiry. The actions page opens only for
+  a service that the person opened in HostBill, and every action needs a form token.
+- **Daily task (CRON-01).** Deletes accounts whose grace period is over, compares statuses and
+  checks the API token, for each server. HostBill emails the result to staff.
+- **Domain and client events (EVENTS-01).** Registered and transferred domains are added, expired
+  and deleted ones removed, as the product says. A changed client name goes to PanelDNS, the
+  email never.
+- Test Connection and the staff panel say when this HostBill does not offer events or its API.
+
+### Changed
+
+- **A client's domains are read from HostBill (API-INT-01).** Customers can add their own active
+  domains, and the domain of an order is added, without "Allow Domains Not in the Client's
+  Account". If the list cannot be read completely, the answer is still no.
+- **The welcome email goes through HostBill (MAIL-01)**, and through PHP's `mail()` only when
+  HostBill does not offer that.
+- The module connects by itself when HostBill has not called `connect()` (CONNECT-02).
+
+### Not connected
+
+No public HostBill source describes these, so nothing was guessed: saving the fields of another
+service (Bulk Sync still lists what to do by hand, and Move Old Fields is not on the actions page),
+a login button outside the DNS manager, buttons next to Create and Suspend, and usage figures.
+
 ## v2.6.0 — 2026-12-25
 
 **Read "Upgrading" before you install this version: the fields on each service moved.**

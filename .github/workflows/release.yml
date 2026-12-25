@@ -62,6 +62,7 @@ jobs:
           #   includes/modules/Hosting/paneldns/class.paneldns.php
           #   includes/modules/Hosting/paneldns/shared/PanelDnsApi.php
           #   includes/modules/Hosting/paneldns/shared/LicenceCheck.php
+          #   includes/modules/Hosting/paneldns/{admin,cron,templates,widgets}/ (from 2.7.0)
           STAGING="$(mktemp -d)/paneldns-hostbill"
           MODDIR="${STAGING}/includes/modules/Hosting/paneldns"
           mkdir -p "${MODDIR}/shared"
@@ -70,6 +71,12 @@ jobs:
           cp modules/servers/paneldns/class.paneldns.php "${MODDIR}/class.paneldns.php"
           cp shared/PanelDnsApi.php    "${MODDIR}/shared/PanelDnsApi.php"
           cp shared/LicenceCheck.php  "${MODDIR}/shared/LicenceCheck.php"
+          # An older tag does not have these; tests/zip-test.php checks that this one does.
+          for dir in admin cron templates widgets; do
+            if [ -d "modules/servers/paneldns/${dir}" ]; then
+              cp -r "modules/servers/paneldns/${dir}" "${MODDIR}/${dir}"
+            fi
+          done
 
           # Update require_once paths for the flattened ZIP layout.
           # In the ZIP: shared/ is at the same depth as class.paneldns.php (both in paneldns/).
