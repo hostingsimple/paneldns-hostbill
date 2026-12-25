@@ -73,6 +73,7 @@ try {
             $here[] = str_replace('\\', '/', substr($item->getPathname(), strlen("{$root}/modules/servers/paneldns/")));
         }
         sort($here);
+        sort($own);
         $check('and that is every file of the module', $here === $own, implode(', ', array_merge(array_diff($here, $own), array_diff($own, $here))));
 
         // The module has to load from where the ZIP puts it.

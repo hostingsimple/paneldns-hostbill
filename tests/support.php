@@ -282,4 +282,3 @@ function has(string $text, string ...$parts): bool
     }
     return true;
 }
-
