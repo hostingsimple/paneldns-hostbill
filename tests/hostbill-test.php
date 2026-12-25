@@ -439,7 +439,25 @@ $visit($m, 7, ['paneldns_action' => ['grace'], 'paneldns_token' => $token]);
 check('nothing else can be called', $w->changes() === []);
 $_GET['paneldns_action'] = 'grace';
 check('a link does nothing, only the form', hasNone($visit($m, 7), 'Grace Expiry:', 'had expired') && $w->changes() === []);
-check('Process Grace Expiry deletes what is due', has($visit($m, 7, $say('grace')), '1 due, 1 deleted') && $w->changes() === ['DELETE /api/v1/sub-clients/43']);
+$w->subs[43] += ['name' => 'O\'Neil <b>', 'email' => 'o@example.com'];
+$page = $visit($m, 7, $say('grace'));
+check('Show Expired Accounts lists them and deletes nothing', $w->changes() === [] && has($page, 'Service #30: sub-client #43 (O&#039;Neil &lt;b&gt;, o@example.com), deletion date ' . date('Y-m-d'), 'value="grace-delete"', 'name="paneldns_services" value="30"', 'Delete 1 account<'));
+check('the page has that button only after the list', hasNone($visit($m, 7), 'grace-delete', 'btn-danger') && hasNone($visit($m, 7, $say('resync')), 'grace-delete'));
+foreach (['no list' => [], 'an empty one' => ['paneldns_services' => ''], 'text' => ['paneldns_services' => '30,x'], 'an array' => ['paneldns_services' => ['30']], 'other services' => ['paneldns_services' => '7,8,31']] as $what => $sent) {
+    $visit($m, 7, $say('grace-delete', $sent));
+    check("nothing is deleted with {$what}", $w->changes() === []);
+}
+check('the list needs the token too', has($visit($m, 7, ['paneldns_action' => 'grace-delete', 'paneldns_services' => '30', 'paneldns_token' => 'x']), 'had expired') && $w->changes() === []);
+check('confirming the list deletes it', has($visit($m, 7, $say('grace-delete', ['paneldns_services' => '30'])), '1 due, 1 deleted') && $w->changes() === ['DELETE /api/v1/sub-clients/43']);
+check('and then the list is empty', has($page = $visit($m, 7, $say('grace')), 'no account on this server can be deleted now') && !has($page, 'grace-delete'));
+[$m, $w] = plainModule([$mine(), row(31, ['option5' => '43']),
+    row(30, ['option5' => '43', 'option6' => date('Y-m-d')], ['status' => 'Terminated', 'date_terminated' => date('Y-m-d', strtotime('-3 days'))])]);
+$w->subs[43] = ['id' => 43, 'status' => 'suspended'];
+$_SESSION['paneldns_staff'] = [7 => $token];
+check('an account that would be kept is not offered, and the page says why', has($page = $visit($m, 7, $say('grace')), 'will be kept, because service #31 uses the account too') && !has($page, 'grace-delete'));
+$page = $visit($m, 7);
+check('the page says which actions are for the whole server', strpos($page, 'This service') < strpos($page, 'value="welcome"') && strpos($page, 'value="welcome"') < strpos($page, 'All services on this server') && strpos($page, 'All services on this server') < strpos($page, 'value="bulk"')
+    && substr_count($page, 'confirm(') === 1);
 
 [$m, $w] = plainModule([$mine(), row(8, ['option5' => '43'])]);
 $_SESSION['paneldns_staff'] = [7 => $token];

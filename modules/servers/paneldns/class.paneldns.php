@@ -67,7 +67,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * Module version — bump in lockstep with the repo release tag and
      * PanelDnsApiHb::MODULE_VERSION (tests/module-test.php checks all of them).
      */
-    protected $version = '2.7.0';
+    protected $version = '2.7.1';
 
     /** IMPORT-API-01: PanelDNS's limit for POST /zones/{id}/import (`zone_file` max:51200). */
     const IMPORT_MAX_CHARS = 51200;
@@ -182,6 +182,10 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
     /** FORM-KEEP-01: what was typed in a form that was refused, by form name. */
     private array $typed = [];
+
+    /** @var array<string, array{field:string, text:string}> FORM-ERROR-01: why a record form was refused */
+    private array $refused = [];
+    private bool $refusedShown = false;
 
     /**
      * CACHE-01: 60-second in-process summary cache keyed by server identity + sub-client ID.
@@ -925,10 +929,10 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     {
         $missing = [];
         if (!class_exists('ApiWrapper')) {
-            $missing[] = 'this HostBill does not let modules use its API, so the staff panel, the daily task, events and the check of a client\'s own domains do not work.';
+            $missing[] = 'This HostBill does not let modules use its API, so the staff panel, the daily task, events and the check of a client\'s own domains do not work.';
         }
         if (!self::hasEvents()) {
-            $missing[] = 'this HostBill does not send events to the module, so new and expired domains and changed client names are not passed on.';
+            $missing[] = 'This HostBill does not send events to the module, so new and expired domains and changed client names are not passed on.';
         }
         return $missing;
     }
@@ -1065,20 +1069,32 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
     /** STAFF-01: action => [label, what it does]. Move Old Fields is not here: it cannot save. */
     const STAFF_ACTIONS = [
-        'resync'  => ['Resync Status', 'Read this account from PanelDNS again.'],
-        'welcome' => ['Resend Welcome Email', 'Send it to this client again.'],
-        'bulk'    => ['Bulk Sync', 'List the services on this server that have no PanelDNS account.'],
-        'grace'   => ['Process Grace Expiry', 'Delete the accounts on this server whose deletion date has come, with their domains.'],
+        'resync'  => ['Resync Status', 'Read this account from PanelDNS again.', self::FOR_SERVICE, ''],
+        'welcome' => ['Resend Welcome Email', 'Send it to this client again.', self::FOR_SERVICE, 'Send the welcome email to this client again?'],
+        'bulk'    => ['Bulk Sync', 'List the services on this server that have no PanelDNS account.', self::FOR_SERVER, ''],
+        'grace'   => ['Show Expired Accounts', 'List the accounts whose deletion date has come. You can delete them after you have seen the list.', self::FOR_SERVER, ''],
     ];
+    const FOR_SERVICE = 'This service';
+    const FOR_SERVER  = 'All services on this server';
+
+    /** @var list<array{id:int, text:string}> GRACE-LIST-01: what the last 'grace' action found */
+    private array $expired = [];
+
+    /** @return list<array{id:int, text:string}> */
+    public function expired(): array
+    {
+        return $this->expired;
+    }
 
     /**
      * STAFF-01: run one action on a service from forService(). Never fails.
      *
      * @return list<array{ok:bool, text:string}> what to show, as plain text
      */
-    public function staffAction(string $action): array
+    public function staffAction(string $action, array $services = []): array
     {
-        $this->told = [];
+        $this->told    = [];
+        $this->expired = [];
         if ($action === 'welcome') {
             $this->loadClient();
         }
@@ -1086,7 +1102,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             'resync'  => $this->resyncStatus(),
             'welcome' => $this->resendWelcome(),
             'bulk'    => $this->bulkSync(),
-            'grace'   => $this->processGraceExpiry(),
+            'grace'   => $this->listExpired(),
+            // Only what staff saw in the list, never everything.
+            'grace-delete' => $services === [] ? null : $this->deleteExpired(array_map('intval', $services)),
             default   => null,
         };
         // plain() made them HTML; the page escapes text itself.
@@ -1178,11 +1196,36 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         });
     }
 
+    /** GRACE-LIST-01 (2.7.1): find the accounts that can be deleted now, and delete nothing. */
+    private function listExpired(): bool
+    {
+        return $this->run('Show Expired Accounts', function (): bool {
+            $result = $this->expireGrace((int) ($this->account_details['server_id'] ?? 0), null, false);
+            if ($result === null) {
+                return $this->staffFail('HostBill\'s services or PanelDNS\'s accounts could not be read, so there is no list.');
+            }
+            $this->expired = $result['found'];
+            if ($result['found'] === []) {
+                $this->tell(true, 'PanelDNS: no account on this server can be deleted now.');
+            }
+            if ($result['notes'] !== []) {
+                $this->tell(true, 'PanelDNS: ' . implode(' ', array_slice($result['notes'], 0, 30)));
+            }
+            return true;
+        });
+    }
+
     /** Delete the accounts whose grace period is over. */
     public function processGraceExpiry(): bool
     {
-        return $this->run('Process Grace Expiry', function (): bool {
-            $result = $this->expireGrace((int) ($this->account_details['server_id'] ?? 0));
+        return $this->deleteExpired(null);
+    }
+
+    /** @param int[]|null $only just these services; null for every one that is due */
+    private function deleteExpired(?array $only): bool
+    {
+        return $this->run('Process Grace Expiry', function () use ($only): bool {
+            $result = $this->expireGrace((int) ($this->account_details['server_id'] ?? 0), $only);
             if ($result === null) {
                 return $this->staffFail('HostBill\'s services or PanelDNS\'s accounts could not be read, so nothing was deleted.');
             }
@@ -1206,25 +1249,29 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      * this termination, and no live service may use the account. Anything that cannot be
      * confirmed is kept.
      *
-     * @return array{due:int, deleted:int, kept:int, notes:string[]}|null null: nothing could be read
+     * GRACE-LIST-01 (2.7.1): without $delete the same checks are made and 'found' lists what
+     * would be deleted.
+     *
+     * @param int[]|null $only just these services; null for all
+     * @return array{due:int, deleted:int, kept:int, notes:string[], found:list<array{id:int, text:string}>}|null null: nothing could be read
      */
-    private function expireGrace(int $serverId): ?array
+    private function expireGrace(int $serverId, ?array $only = null, bool $delete = true): ?array
     {
         $rows = $serverId > 0 ? $this->serviceRows() : null;
         $due  = [];
         foreach ($rows ?? [] as $id => $row) {
-            if ($row['server_id'] === $serverId && $this->isDue($row)) {
+            if ($row['server_id'] === $serverId && $this->isDue($row) && ($only === null || in_array($id, $only, true))) {
                 $due[] = $id;
             }
         }
         // Old services keep their number and date when they cannot be cleared, so ask PanelDNS
         // which accounts still exist instead of deleting them again every day.
-        $known  = $rows === null ? null : ($due === [] ? [] : $this->subClientStatuses());
+        $known  = $rows === null ? null : ($due === [] ? [] : $this->subClients());
         if ($known === null) {
             return null;
         }
 
-        $result = ['due' => 0, 'deleted' => 0, 'kept' => 0, 'notes' => []];
+        $result = ['due' => 0, 'deleted' => 0, 'kept' => 0, 'notes' => [], 'found' => []];
         foreach ($due as $id) {
             $row         = $this->serviceRows($id)[$id] ?? null;
             $subClientId = (int) ($row['fields'][self::FIELD_SUB_CLIENT] ?? 0);
@@ -1253,6 +1300,13 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 }
             }
 
+            if ($why === null && !$delete) {
+                // Plain text: the page escapes it.
+                $who = implode(', ', array_filter([$known[$subClientId]['name'] ?? '', $known[$subClientId]['email'] ?? ''], static fn ($v): bool => is_string($v) && $v !== ''));
+                $result['found'][] = ['id' => $id, 'text' => "Service #{$id}: sub-client #{$subClientId}" . ($who !== '' ? " ({$who})" : '')
+                    . ', deletion date ' . $row['fields'][self::FIELD_DELETE_ON]];
+                continue;
+            }
             if ($why === null) {
                 $resp = $this->api->deleteSubClient($subClientId);
                 if ($resp['ok']) {
@@ -1263,7 +1317,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 $why = 'PanelDNS refused: ' . self::plain((string) $resp['error']);
             }
             $result['kept']++;
-            $result['notes'][] = "Service #{$id}: sub-client #{$subClientId} was kept, because {$why}.";
+            $result['notes'][] = "Service #{$id}: sub-client #{$subClientId} " . ($delete ? 'was' : 'will be') . " kept, because {$why}.";
         }
         return $result;
     }
@@ -1278,19 +1332,26 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             && $date <= date('Y-m-d');
     }
 
-    /** @return array<int, string>|null account ID => status, or null when the list is not complete */
-    private function subClientStatuses(): ?array
+    /** @return array<int, array>|null the accounts by ID, or null when the list is not complete */
+    private function subClients(): ?array
     {
         $list = $this->api->getAllPages('/api/v1/sub-clients');
         if (!$list['ok'] || $list['truncated']) {
             return null;
         }
-        $statuses = [];
+        $accounts = [];
         foreach ($list['data'] as $account) {
-            $statuses[(int) ($account['id'] ?? 0)] = strtolower((string) ($account['status'] ?? ''));
+            $accounts[(int) ($account['id'] ?? 0)] = $account;
         }
-        unset($statuses[0]);
-        return $statuses;
+        unset($accounts[0]);
+        return $accounts;
+    }
+
+    /** @return array<int, string>|null account ID => status, or null when the list is not complete */
+    private function subClientStatuses(): ?array
+    {
+        $accounts = $this->subClients();
+        return $accounts === null ? null : array_map(static fn (array $a): string => strtolower((string) ($a['status'] ?? '')), $accounts);
     }
 
     /**
@@ -1912,14 +1973,15 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $names = [];
             foreach ($list['data'] as $zone) {
                 if (is_array($zone)) {
-                    $names[] = ($zone['name'] ?? '') . (self::zoneIsOnNoServer($zone) ? ' (on no DNS server)' : '');
+                    $status  = strtolower((string) ($zone['status'] ?? 'active'));
+                    $names[] = ($zone['name'] ?? '') . (self::zoneIsOnNoServer($zone) ? ' (on no DNS server)' : ($status !== 'active' ? " ({$status})" : ''));
                 }
             }
             $more = (int) ($list['meta']['total'] ?? 0) - count($names);
             $rows['Domain names'] = implode(', ', $names) . ($more > 0 ? " and {$more} more" : '');
         }
         if ($this->missingInHostBill() !== []) {
-            $rows['Not available'] = implode('; ', $this->missingInHostBill());
+            $rows['Not available'] = implode(' ', $this->missingInHostBill());
         }
         $rows['Module version'] = (string) $this->version;
         return $rows;
@@ -2009,6 +2071,8 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $this->post  = $post;
         $this->uri   = $uri;
         $this->typed = [];
+        $this->refused      = [];
+        $this->refusedShown = false;
 
         $this->connectToServer();
         if (!$this->api) {
@@ -2029,9 +2093,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
 
         $action = $this->input($post, 'pdns_action');
         if ($action !== '') {
-            return $this->change($action);
+            return $this->wrap($this->change($action));
         }
-        return match ($this->input($get, 'pdns')) {
+        return $this->wrap(match ($this->input($get, 'pdns')) {
             'zones'       => $this->renderZonesList(),
             'records'     => $this->renderRecords(),
             'zone-create' => $this->renderZoneCreate(),
@@ -2039,7 +2103,49 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             'zone-export' => $this->doZoneExport(),
             'sso'         => $this->renderSignIn(),
             default       => $this->renderOverview(),
-        };
+        });
+    }
+
+    /**
+     * PHONE-01 (2.7.1): the few styles the pages need, all inside .pdns so that the rest of
+     * HostBill's page is not touched. On a phone each table row becomes a block. A space follows
+     * every { so that a template engine leaves it alone.
+     */
+    const STYLE = <<<'CSS'
+.pdns .pdns-scroll { overflow-x: auto; }
+.pdns .pdns-table { width: 100%; font-size: 14px; }
+.pdns .pdns-value { max-width: 340px; overflow-wrap: anywhere; }
+.pdns .pdns-note { font-size: 13px; }
+.pdns .pdns-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.pdns .pdns-actions form { margin: 0; }
+.pdns .pdns-actions .btn { min-height: 32px; }
+.pdns .pdns-delete { background: #fff; color: #b42318; border: 1px solid #d9a49e; }
+.pdns .pdns-delete:hover, .pdns .pdns-delete:focus { background: #b42318; color: #fff; }
+.pdns .pdns-fields { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 12px; }
+.pdns .pdns-fields > * { flex: 1 1 150px; min-width: 0; margin: 0; font-size: 13px; font-weight: normal; }
+.pdns .pdns-fields > .pdns-wide { flex: 3 1 260px; }
+.pdns .pdns-fields .form-control { width: 100%; height: auto; min-height: 36px; margin-top: 4px; font-size: 14px; }
+.pdns .pdns-hint { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+.pdns summary { cursor: pointer; padding: 4px 0; }
+.pdns .pdns-ns code { color: inherit; background: none; padding: 0; font-size: 14px; user-select: all; overflow-wrap: anywhere; }
+@media (max-width: 767px) {
+  .pdns .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; white-space: normal; }
+  .pdns .pdns-actions .btn { min-height: 44px; }
+  .pdns .form-control, .pdns .pdns-fields .form-control { min-height: 44px; font-size: 16px; }
+  .pdns summary { padding: 12px 0; }
+  .pdns .pdns-table, .pdns .pdns-table tbody, .pdns .pdns-table tr, .pdns .pdns-table td { display: block; width: auto; }
+  .pdns .pdns-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+  .pdns .pdns-table tr { padding: 12px 8px; border-top: 1px solid rgba(127, 127, 127, .4); }
+  .pdns .pdns-table td { max-width: none; padding: 2px 0; border: 0; }
+  .pdns .pdns-table td[data-label]::before { content: attr(data-label) ": "; font-weight: 600; }
+  .pdns .pdns-table .pdns-none { display: none; }
+  .pdns .pdns-actions { margin-top: 8px; }
+}
+CSS;
+
+    private function wrap(string $page): string
+    {
+        return '<div class="pdns"><style>' . self::STYLE . '</style>' . $page . '</div>';
     }
 
     /** One submitted value as trimmed text; '' when it is missing or not text. */
@@ -2138,9 +2244,21 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return '<div class="alert alert-' . $kind . '" style="margin-bottom:12px;">' . $this->h($text) . '</div>';
     }
 
-    private function link(string $url, string $label, string $class): string
+    /** NAME-01 (2.7.1): $about says which row a repeated button belongs to, for screen readers. */
+    private function link(string $url, string $label, string $class, string $about = ''): string
     {
-        return '<a href="' . $this->h($url) . '" class="btn ' . $class . '">' . $this->h($label) . '</a> ';
+        return '<a href="' . $this->h($url) . '" class="btn ' . $class . '"' . ($about !== '' ? ' aria-label="' . $this->h("{$label} {$about}") . '"' : '') . '>' . $this->h($label) . '</a> ';
+    }
+
+    private function deleteButton(string $about): string
+    {
+        return '<button type="submit" class="btn btn-sm pdns-delete" aria-label="' . $this->h("Delete {$about}") . '">Delete</button>';
+    }
+
+    /** A form attribute that asks first. JS-ESC-01: a JS string literal, then escaped for the attribute. */
+    private static function confirmFirst(string $question): string
+    {
+        return 'onsubmit="return confirm(' . htmlspecialchars(self::jsString($question), ENT_QUOTES, 'UTF-8') . ')"';
     }
 
     /** The start of a form: action, token and hidden fields. The action never keeps ?edit=. */
@@ -2176,8 +2294,12 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             . $this->usageCard('DNS records in total', (int) ($resp['data']['usage']['records'] ?? 0), 0,
                 $records > 0 ? "Up to {$records} per domain" : '')
             . '</div>';
+        if ($can) {
+            $out .= $this->planFullHtml((int) ($resp['data']['usage']['zones'] ?? 0), $zones);
+        }
 
-        $out .= $this->nameserverHtml($this->cachedNameservers());
+        $out .= $this->nameserverHtml($this->cachedNameservers(), 'Connect your domain', true,
+            'If the page of a domain shows other nameservers, use those for that domain.');
 
         // ADMIN-PAGE-01: the first page (a fixed 50) is enough for a warning.
         $list = $this->api->get('/api/v1/zones', ['sub_client_id' => $id]);
@@ -2230,14 +2352,40 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         return $own !== [] ? $own : $this->cachedNameservers();
     }
 
-    private function nameserverHtml(array $names): string
+    /**
+     * NS-STEPS-01 (2.7.1): the nameservers, with what to do first: a domain that is pointed here
+     * before its records are in place takes the website and email offline.
+     */
+    private function nameserverHtml(array $names, string $title, bool $open, string $note = ''): string
     {
         if ($names === []) {
             return '';
         }
-        return '<div style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:4px;padding:10px 14px;margin-bottom:14px;font-size:13px;color:#0c4a6e;">'
-            . '<strong>Point your domain to these nameservers:</strong> '
-            . implode(', ', array_map(fn ($n) => '<code>' . $this->h($n) . '</code>', $names)) . '</div>';
+        return '<details class="pdns-ns"' . ($open ? ' open' : '') . ' style="background:#f0f9ff;border:1px solid #bae6fd;border-radius:4px;padding:8px 14px;margin-bottom:14px;font-size:14px;color:#0c4a6e;">'
+            . '<summary><strong>' . $this->h($title) . '</strong></summary>'
+            . '<ol style="margin:4px 0 8px;padding-left:20px;">'
+            . '<li>First add the records that your website and email need. Without them, both stop working after step 2.</li>'
+            . '<li>At the company where you registered the domain, replace its nameservers with these:'
+            . '<ul style="margin:4px 0;padding-left:16px;">' . implode('', array_map(fn ($n) => '<li><code>' . $this->h($n) . '</code></li>', $names)) . '</ul></li>'
+            . '<li>Wait. It can take up to two days before everyone sees the change.</li></ol>'
+            . '<p style="margin:0 0 4px;">Does your domain use these nameservers already? Then you are done.' . ($note !== '' ? ' ' . $this->h($note) : '') . '</p></details>';
+    }
+
+    /** PLAN-FULL-01 (2.7.1): why no domain can be added, or ''. A limit of 0 is no limit. */
+    private function planFullHtml(int $used, int $limit): string
+    {
+        if ($limit <= 0 || $used < $limit) {
+            return '';
+        }
+        return $this->notice('info', ($limit === 1 ? 'You are using the 1 domain' : "You are using all {$limit} domains")
+            . ' in your plan. To add another, delete one you no longer need, or contact support about a bigger plan.');
+    }
+
+    /** The number of domains in this customer's plan; 0 when there is no limit or it is not known. */
+    private function zoneLimit(): int
+    {
+        $resp = $this->cachedSubClientSummary($this->subClientId());
+        return $resp['ok'] ? (int) ($resp['data']['limits']['zones'] ?? 0) : 0;
     }
 
     private function renderZonesList(): string
@@ -2249,12 +2397,18 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         if (!$resp['ok']) {
             return $out . $this->notice('danger', $this->apiError($resp));
         }
-        $out .= $can
-            ? '<p>' . $this->link($this->pageUrl('zone-create'), 'Add a domain', 'btn-sm btn-success')
-                . $this->link($this->pageUrl('zone-import'), 'Import a zone file', 'btn-sm btn-default') . '</p>'
-            : $this->notice('danger', self::MSG_SUSPENDED);
-        if ($resp['data'] === []) {
-            return $out . $this->notice('info', 'You have no domains here yet.');
+        $none = $resp['data'] === [];
+        if (!$can) {
+            $out .= $this->notice('danger', self::MSG_SUSPENDED);
+        } else {
+            $full = $this->planFullHtml(count($resp['data']), $this->zoneLimit());
+            $out .= $full . '<div class="pdns-actions" style="margin-bottom:12px;">'
+                . ($full === '' ? $this->link($this->pageUrl('zone-create'), 'Add a domain', 'btn-sm btn-primary') : '')
+                // A file is imported into a domain, so there must be one.
+                . ($none ? '' : $this->link($this->pageUrl('zone-import'), 'Import a zone file', 'btn-sm btn-default')) . '</div>';
+        }
+        if ($none) {
+            return $out . $this->notice('info', 'You have no domains here yet.' . ($can ? ' Add one to start; you can then add its records.' : ''));
         }
 
         $rows = '';
@@ -2262,19 +2416,21 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $zoneId = (int) ($zone['id'] ?? 0);
             $name   = (string) ($zone['name'] ?? '');
             $state  = $this->zoneState($zone);
-            $rows  .= '<tr><td>' . $this->h($name) . '</td><td title="' . $this->h($state['help']) . '">' . $this->h($state['label']) . '</td><td>'
-                . $this->link($this->pageUrl('records', ['zone' => $zoneId]), $can ? 'Manage' : 'View', 'btn-xs btn-primary')
-                . $this->link($this->pageUrl('zone-export', ['zone' => $zoneId]), 'Export', 'btn-xs btn-default');
-            if ($can && ($zone['status'] ?? '') !== 'suspended') {
+            $edit   = $can && ($zone['status'] ?? '') !== 'suspended';
+            $rows  .= '<tr role="row"><td role="cell"><strong>' . $this->h($name) . '</strong></td><td role="cell" data-label="Status">' . $this->h($state['label'])
+                . ($state['help'] !== '' ? '<div class="pdns-note">' . $this->h($state['help']) . '</div>' : '') . '</td><td role="cell"><div class="pdns-actions">'
+                . $this->link($this->pageUrl('records', ['zone' => $zoneId]), $edit ? 'Manage' : 'View', 'btn-sm btn-primary', $name)
+                . $this->link($this->pageUrl('zone-export', ['zone' => $zoneId]), 'Export', 'btn-sm btn-default', $name);
+            if ($edit) {
                 $rows .= $this->formOpen('do-zone-delete', ['zone_id' => $zoneId], 'zones',
-                    // JS-ESC-01: a JS string literal (jsString()), then HTML-escaped for the attribute.
-                    'style="display:inline;" onsubmit="return confirm(' . $this->h(self::jsString("Delete {$name} and all its DNS records? This cannot be undone.")) . ')"')
-                    . '<button type="submit" class="btn btn-xs btn-danger">Delete</button></form>';
+                    self::confirmFirst("Delete {$name} and all its DNS records? This cannot be undone."))
+                    . $this->deleteButton($name) . '</form>';
             }
-            $rows .= '</td></tr>';
+            $rows .= '</div></td></tr>';
         }
-        return $out . '<table class="table table-striped table-hover" style="font-size:13px;">'
-            . '<thead><tr><th>Domain</th><th>Status</th><th>Actions</th></tr></thead><tbody>' . $rows . '</tbody></table>';
+        return $out . '<div class="pdns-scroll"><table class="table table-striped table-hover pdns-table" role="table">'
+            . '<thead><tr role="row"><th role="columnheader" scope="col">Domain</th><th role="columnheader" scope="col">Status</th><th role="columnheader" scope="col">Actions</th></tr></thead>'
+            . '<tbody>' . $rows . '</tbody></table></div>';
     }
 
     /** The records of one domain, with the forms and DNSSEC. */
@@ -2290,8 +2446,10 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $state   = $this->zoneState($zone);
         $can     = $this->canChange() && ($zone['status'] ?? '') !== 'suspended';
         $canEdit = $can && ($zone['kind'] ?? 'primary') !== 'secondary';
-        $out     = $this->flashHtml() . $this->heading('DNS records for ' . ($zone['name'] ?? ''), 'zones', 'Back to your domains')
-            . $this->nameserverHtml($this->zoneNameservers($zone));
+        $name    = (string) ($zone['name'] ?? '');
+        $flash   = $this->flashHtml();
+        $out     = $this->heading('DNS records for ' . $name, 'zones', 'Back to your domains')
+            . $this->nameserverHtml($this->zoneNameservers($zone), 'Nameservers for ' . $name, false);
         if ($state['help'] !== '') {
             $out .= $this->notice('warning', $state['label'] . '. ' . $state['help']);
         } elseif (!$can) {
@@ -2303,20 +2461,44 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         // PAGE-01: records honour per_page (1-500); read every page.
         $records = $this->api->getAllPages("/api/v1/zones/{$zoneId}/records", ['per_page' => 500]);
         if (!$records['ok']) {
-            return $out . $this->notice('danger', $this->apiError($records));
+            return $flash . $this->refusedHtml() . $out . $this->notice('danger', $this->apiError($records));
         }
-        $out .= $this->recordsTableHtml($zoneId, $records['data'], $canEdit);
+        $out .= $this->recordsTableHtml($zoneId, $name, $records['data'], $canEdit);
         if ($canEdit) {
             $out .= '<div class="panel panel-default" style="margin-top:16px;"><div class="panel-heading"><strong>Add a record</strong></div><div class="panel-body">'
                 . $this->recordFormHtml($zoneId, null, $this->typed['record-new'] ?? []) . '</div></div>';
         }
-        return $out . $this->dnssecHtml($zoneId, $can);
+        return $flash . $this->refusedHtml() . $out . $this->dnssecHtml($zoneId, $can);
     }
 
-    private function recordsTableHtml(int $zoneId, array $records, bool $canEdit): string
+    /**
+     * FORM-ERROR-01 (2.7.1): what is above the page after a refused record. The form itself has
+     * the reason; when that form is not on the page, the reason is here.
+     */
+    private function refusedHtml(): string
+    {
+        if ($this->refused === []) {
+            return '';
+        }
+        return $this->notice('danger', $this->refusedShown
+            ? 'Nothing was saved yet. The form below says what to correct.'
+            : implode(' ', array_column($this->refused, 'text')));
+    }
+
+    /** The full name of a record: www in example.com is www.example.com. */
+    private static function fullName(string $name, string $zone): string
+    {
+        $name = rtrim($name, '.');
+        if ($name === '' || $name === '@' || $name === $zone) {
+            return $zone;
+        }
+        return str_ends_with($name, '.' . $zone) ? $name : "{$name}.{$zone}";
+    }
+
+    private function recordsTableHtml(int $zoneId, string $zoneName, array $records, bool $canEdit): string
     {
         if ($records === []) {
-            return $this->notice('info', 'This domain has no records yet.');
+            return $this->notice('info', 'This domain has no records yet.' . ($canEdit ? ' Add the ones your website and email need below.' : ''));
         }
         $editId = (int) $this->input($this->get, 'edit');
         $rows   = '';
@@ -2324,26 +2506,35 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $id   = (int) ($rec['id'] ?? 0);
             $lock = self::recordLock($rec);
             if ($canEdit && $lock === '' && $id > 0 && $id === $editId) {
-                $rows .= '<tr style="background:#fffbeb;"><td colspan="6">' . $this->recordFormHtml($zoneId, $rec, $this->typed['record-' . $id] ?? []) . '</td></tr>';
+                $rows .= '<tr role="row" style="background:#fffbeb;"><td role="cell" colspan="6">' . $this->recordFormHtml($zoneId, $rec, $this->typed['record-' . $id] ?? []) . '</td></tr>';
                 continue;
             }
+            $type    = (string) ($rec['type'] ?? '');
+            $value   = (string) ($rec['content'] ?? '');
+            $about   = $type . ' record of ' . self::fullName((string) ($rec['name'] ?? ''), $zoneName);
             $actions = '';
             if ($canEdit && $lock !== '') {
                 // RECORD-LOCK-01 (2.6.0): a locked record has no buttons.
-                $actions = '<small>' . $this->h($lock) . '</small>';
+                $actions = '<span class="pdns-note">' . $this->h($lock) . '</span>';
             } elseif ($canEdit) {
-                $actions = $this->link($this->pageUrl('records', ['zone' => $zoneId, 'edit' => $id]), 'Edit', 'btn-xs btn-default')
-                    . $this->formOpen('do-record-delete', ['zone_id' => $zoneId, 'record_id' => $id], 'records',
-                        'style="display:inline;" onsubmit="return confirm(\'Delete this record?\')"')
-                    . '<button type="submit" class="btn btn-xs btn-danger">Delete</button></form>';
+                $actions = $this->link($this->pageUrl('records', ['zone' => $zoneId, 'edit' => $id]), 'Edit', 'btn-sm btn-default', $about)
+                    . $this->formOpen('do-record-delete', ['zone_id' => $zoneId, 'record_id' => $id], 'records', self::confirmFirst(
+                        "Delete the {$about}?\n\n" . (mb_strlen($value, 'UTF-8') > 100 ? mb_substr($value, 0, 100, 'UTF-8') . '…' : $value) . "\n\nThis cannot be undone."))
+                    . $this->deleteButton($about) . '</form>';
             }
-            $rows .= '<tr><td>' . $this->h($rec['name'] ?? '') . '</td><td>' . $this->h($rec['type'] ?? '') . '</td>'
-                . '<td style="max-width:280px;word-break:break-all;">' . $this->h($rec['content'] ?? '') . '</td>'
-                . '<td>' . $this->h($rec['ttl'] ?? '') . '</td><td>' . $this->h($rec['priority'] ?? '') . '</td><td>' . $actions . '</td></tr>';
+            $priority = (string) ($rec['priority'] ?? '');
+            $rows .= '<tr role="row"><td role="cell" data-label="Name">' . $this->h($rec['name'] ?? '') . '</td><td role="cell" data-label="Type">' . $this->h($type) . '</td>'
+                . '<td role="cell" data-label="Value" class="pdns-value">' . $this->h($value) . '</td>'
+                . '<td role="cell" data-label="TTL (seconds)">' . $this->h($rec['ttl'] ?? '') . '</td>'
+                . '<td role="cell" data-label="Priority"' . ($priority === '' ? ' class="pdns-none"' : '') . '>' . $this->h($priority) . '</td>'
+                . '<td role="cell"><div class="pdns-actions">' . $actions . '</div></td></tr>';
         }
-        return '<table class="table table-condensed table-hover" style="font-size:12px;">'
-            . '<thead><tr><th>Name</th><th>Type</th><th>Value</th><th>TTL (seconds)</th><th>Priority</th><th>Actions</th></tr></thead>'
-            . '<tbody>' . $rows . '</tbody></table>';
+        $head = '';
+        foreach (['Name', 'Type', 'Value', 'TTL (seconds)', 'Priority', 'Actions'] as $label) {
+            $head .= '<th role="columnheader" scope="col">' . $label . '</th>';
+        }
+        return '<div class="pdns-scroll"><table class="table table-condensed table-hover pdns-table" role="table">'
+            . '<thead><tr role="row">' . $head . '</tr></thead><tbody>' . $rows . '</tbody></table></div>';
     }
 
     /**
@@ -2352,37 +2543,84 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
      */
     private function recordFormHtml(int $zoneId, ?array $rec, array $typed): string
     {
-        $value   = fn (string $key, $default): string => (string) ($typed[$key] ?? $rec[$key] ?? $default);
+        $key     = $rec === null ? 'new' : (string) (int) ($rec['id'] ?? 0);
+        $error   = $this->refused['record-' . $key] ?? null;
+        $value   = fn (string $name, $default): string => (string) ($typed[$name] ?? $rec[$name] ?? $default);
         $stored  = strtoupper((string) ($rec['type'] ?? ''));
         $current = strtoupper($value('type', 'A'));
-        if ($rec !== null && !isset(self::RECORD_TYPES[$stored])) {
+        $known   = $rec === null || isset(self::RECORD_TYPES[$stored]);
+        $current = isset(self::RECORD_TYPES[$current]) ? $current : 'A';
+
+        // FORM-ERROR-01 (2.7.1): the field that is wrong says so and gets the cursor, so a phone
+        // scrolls to it.
+        $state = function (string $name, string $hint = '') use ($error, $key): string {
+            $wrong = $error !== null && $error['field'] === $name;
+            $ids   = trim(($wrong ? "pdns-error-{$key} " : '') . $hint);
+            return ($wrong ? ' aria-invalid="true" autofocus' : '') . ($ids !== '' ? ' aria-describedby="' . $ids . '"' : '');
+        };
+        $field = fn (string $label, string $html, string $class = ''): string =>
+            '<label' . ($class !== '' ? ' class="' . $class . '"' : '') . '>' . $this->h($label) . $html . '</label>';
+        $text  = fn (string $name, $default, string $more, string $hint = ''): string =>
+            '<input name="' . $name . '" value="' . $this->h($value($name, $default)) . '" class="form-control" autocomplete="off" ' . $more . $state($name, $hint) . '>';
+
+        if (!$known) {
             // RECORD-LOCK-01: the form does not know this type, so it cannot be changed.
-            $type = '<input type="text" value="' . $this->h($stored) . '" class="form-control input-sm" disabled>';
+            $type = '<input type="text" value="' . $this->h($stored) . '" class="form-control" disabled>';
         } else {
-            $type = '<select name="type" class="form-control input-sm">';
-            foreach (self::RECORD_TYPES as $name => $example) {
-                $type .= '<option value="' . $name . '" title="' . $this->h('For example ' . $example) . '"' . ($name === $current ? ' selected' : '') . '>' . $name . '</option>';
+            // RECORD-HELP-01 (2.7.1): each type says what it is for, the usual ones first.
+            $type = '<select name="type" class="form-control"' . $state('type') . '>';
+            foreach (['Most used' => true, 'Advanced' => false] as $group => $common) {
+                $type .= '<optgroup label="' . $group . '">';
+                foreach (self::RECORD_TYPES as $name => $example) {
+                    if (in_array($name, self::COMMON_TYPES, true) === $common) {
+                        $type .= '<option value="' . $name . '" data-example="' . $this->h($example) . '"' . (in_array($name, self::PRIORITY_TYPES, true) ? ' data-priority="1"' : '')
+                            . ($name === $current ? ' selected' : '') . '>' . $this->h($name . ': ' . self::RECORD_USES[$name]) . '</option>';
+                    }
+                }
+                $type .= '</optgroup>';
             }
             $type .= '</select>';
         }
-        $field = fn (string $label, string $html): string => '<label style="font-size:11px;font-weight:normal;display:block;">' . $this->h($label) . $html . '</label>';
-        $text  = fn (string $name, $default, string $more): string =>
-            '<input name="' . $name . '" value="' . $this->h($value($name, $default)) . '" class="form-control input-sm" ' . $more . '>';
+        $hint = $known ? '<span class="pdns-hint" id="pdns-hint-' . $key . '">' . $this->h("Example for {$current}: " . self::RECORD_TYPES[$current]) . '</span>' : '';
+        $ttl  = $value('ttl', self::TTL_DEFAULT);
 
         return $this->formOpen(
             $rec === null ? 'do-record-create' : 'do-record-update',
             ['zone_id' => $zoneId] + ($rec === null ? [] : ['record_id' => (int) ($rec['id'] ?? 0)]),
             'records',
-            'style="display:flex;flex-wrap:wrap;gap:6px;align-items:flex-end;"'
+            'id="pdns-record-' . $key . '"'
         )
-            . $field('Name (@ is the domain itself)', $text('name', '@', 'type="text" maxlength="253" required'))
+            . ($error !== null ? '<div class="alert alert-danger" role="alert" id="pdns-error-' . $key . '">' . $this->h($error['text']) . '</div>' : '')
+            . '<div class="pdns-fields">'
             . $field('Type', $type)
-            . $field('Value', $text('content', '', 'type="text" maxlength="4096" required'))
-            . $field('TTL (seconds)', $text('ttl', self::TTL_DEFAULT, 'type="number" min="60" max="86400"'))
-            . $field('Priority (MX and SRV only)', $text('priority', '', 'type="number" min="0" max="65535"'))
-            . '<button type="submit" class="btn btn-sm btn-primary">' . ($rec === null ? 'Add' : 'Save') . '</button>'
+            . $field('Name (@ is the domain itself)', $text('name', '@', 'type="text" maxlength="253" required autocapitalize="none" spellcheck="false"'))
+            . $field('Value', $text('content', '', 'type="text" maxlength="4096" required autocapitalize="none" spellcheck="false"', $known ? "pdns-hint-{$key}" : '') . $hint, 'pdns-wide')
+            . $field('Priority (MX and SRV only)', $text('priority', '', 'type="number" min="0" max="65535"'), 'pdns-priority')
+            . '</div>'
+            // Opens by itself when the browser refuses the number in it.
+            . '<details style="margin-bottom:12px;"' . ($ttl !== (string) self::TTL_DEFAULT ? ' open' : '') . '><summary>How long others remember it (TTL)</summary><div class="pdns-fields">'
+            . $field('TTL in seconds. 3600 (one hour) is right for most records.', $text('ttl', self::TTL_DEFAULT, 'type="number" min="60" max="86400" oninvalid="this.closest(\'details\').open=true"'))
+            . '</div></details><div class="pdns-actions">'
+            . '<button type="submit" class="btn btn-sm btn-primary">' . ($rec === null ? 'Add record' : 'Save') . '</button>'
             . ($rec === null ? '' : $this->link($this->pageUrl('records', ['zone' => $zoneId]), 'Cancel', 'btn-sm btn-default'))
-            . '</form>';
+            . '</div></form>' . ($known ? self::recordFormScript($key) : '') . $this->sawRefusal($error !== null);
+    }
+
+    /** Remembers that a form on this page shows its own error. */
+    private function sawRefusal(bool $shown): string
+    {
+        $this->refusedShown = $this->refusedShown || $shown;
+        return '';
+    }
+
+    /** Shows the example of the chosen type, and the priority only where there is one. Without it the form works too. */
+    private static function recordFormScript(string $key): string
+    {
+        return '<script>(function () { var f = document.getElementById("pdns-record-' . $key . '"); if (!f) { return; }'
+            . ' var t = f.elements.type, p = f.querySelector(".pdns-priority"), h = document.getElementById("pdns-hint-' . $key . '");'
+            . ' function show() { var o = t.options[t.selectedIndex]; h.textContent = "Example for " + o.value + ": " + o.getAttribute("data-example");'
+            . ' p.style.display = o.hasAttribute("data-priority") ? "" : "none"; }'
+            . ' t.onchange = show; show(); })();</script>';
     }
 
     /** DNSSEC-01: signing state and DS records; nothing when the domain has no DNSSEC. */
@@ -2412,7 +2650,11 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 $out .= '<p><strong>Before you switch it off:</strong> remove the DS record at your registrar and wait two days. Otherwise your domain can stop working.</p>'
                     . '<p><label style="font-weight:normal;"><input type="checkbox" name="ds_removed" value="1" required> I removed the DS record at my registrar.</label></p>';
             }
-            $out .= '<button type="submit" class="btn btn-sm ' . ($on ? 'btn-warning' : 'btn-success') . '">Switch DNSSEC ' . ($on ? 'off' : 'on') . '</button></form>';
+            if (!$on) {
+                $out .= '<p>It protects visitors against forged DNS answers. Your domain works without it.</p>'
+                    . '<p><strong>Switching it on takes two steps:</strong> after you click, this page shows a DS record. Give that to the company where you registered the domain. Until then, nothing changes for visitors.</p>';
+            }
+            $out .= '<button type="submit" class="btn btn-sm ' . ($on ? 'btn-warning' : 'btn-default') . '">Switch DNSSEC ' . ($on ? 'off' : 'on') . '</button></form>';
         }
         return $out . '</div></div>';
     }
@@ -2425,6 +2667,11 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $out = $this->flashHtml() . $this->heading('Add a domain', 'zones', 'Back to your domains');
         if (!$this->canChange()) {
             return $out . $this->notice('danger', self::MSG_SUSPENDED);
+        }
+        $limits = $this->cachedSubClientSummary($this->subClientId());
+        $full   = $this->planFullHtml((int) ($limits['data']['usage']['zones'] ?? 0), $this->zoneLimit());
+        if ($full !== '') {
+            return $out . $full;
         }
         $any   = $this->optionOn('option14');
         $own   = $this->ownDomains() ?? [];
@@ -2467,11 +2714,15 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             $options .= '<option value="' . $this->h($id) . '"' . ($id === ($typed['zone_id'] ?? '') ? ' selected' : '') . '>' . $this->h($zone['name'] ?? '') . '</option>';
         }
         return $out . $this->formOpen('do-zone-import', [], 'zones', 'style="max-width:640px;"')
+            // IMPORT-CONFIRM-01 (2.7.1): PanelDNS replaces the records the domain has.
+            . '<div class="alert alert-warning"><strong>An import replaces the records the domain has now.</strong> Records that are not in the file can be lost, and your website or email with them.'
+            . ' Save a copy first: choose Export next to the domain in <a class="alert-link" href="' . $this->h($this->pageUrl('zones')) . '">your domains</a>.</div>'
             . '<div class="form-group"><label for="pdns-zone">Domain</label><select id="pdns-zone" name="zone_id" class="form-control" required>' . $options . '</select></div>'
             . '<div class="form-group"><label for="pdns-bind">Zone file (BIND format)</label>'
             . '<textarea id="pdns-bind" name="bind" class="form-control" rows="12" maxlength="' . self::IMPORT_MAX_CHARS . '" required style="font-family:monospace;font-size:12px;">'
             . $this->h($typed['bind'] ?? '') . '</textarea>'
-            . '<small class="text-muted">Up to 51,200 characters. Records that are not in the file may be replaced, so include every record you want to keep.</small></div>'
+            . '<div class="pdns-note">Up to 51,200 characters.</div></div>'
+            . '<p><label style="font-weight:normal;"><input type="checkbox" name="replace_ok" value="1" required> The file has every record I want to keep.</label></p>'
             . '<button type="submit" class="btn btn-primary">Import</button></form>';
     }
 
@@ -2493,7 +2744,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         if ($limit > 0) {
             $pct = min(100, (int) round($used * 100 / $limit));
             $bar = '<span style="display:block;width:100%;height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden;">'
-                . '<span style="display:block;height:100%;width:' . $pct . '%;background:' . ($pct >= 90 ? '#dc2626' : ($pct >= 75 ? '#f59e0b' : '#0891b2')) . ';"></span></span>';
+                . '<span style="display:block;height:100%;width:' . $pct . '%;background:' . ($pct >= 90 ? '#b45309' : '#0e7490') . ';"></span></span>';
         }
         return '<div style="border:1px solid #e5e7eb;border-radius:6px;padding:12px 16px;min-width:160px;">'
             . '<div style="font-size:12px;">' . $this->h($label) . '</div>'
@@ -2517,7 +2768,30 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $this->rotateCsrf();
         unset($this->get['edit']);
         $this->typed = [];
+        // The number of domains can be different now.
+        unset(self::$summaryCache[$this->api->identityHash() . ':' . $this->subClientId()]);
         $this->flash($kind, $message);
+    }
+
+    const RECORD_FIELDS = ['name', 'type', 'content', 'ttl', 'priority'];
+
+    /** FORM-ERROR-01 (2.7.1): a mistake in one field of a record form. */
+    private static function wrong(string $field, string $why): \InvalidArgumentException
+    {
+        return new \InvalidArgumentException($why, 1 + (int) array_search($field, self::RECORD_FIELDS, true));
+    }
+
+    /** Keep why a record form ('new' or the record's ID) was refused, for the form to show. */
+    private function refuseRecord(string $form, string $why, string $field = ''): void
+    {
+        $this->refused['record-' . $form] = ['field' => $field, 'text' => $why];
+    }
+
+    /** The field PanelDNS names in a validation error, or ''. */
+    private static function refusedField(array $resp): string
+    {
+        $named = is_array($resp['errors'] ?? null) ? array_keys($resp['errors']) : [];
+        return (string) (array_values(array_intersect(self::RECORD_FIELDS, $named))[0] ?? '');
     }
 
     /** APPROVAL-01 (2.6.0): PanelDNS answers 202 when a person has to approve the change. */
@@ -2626,6 +2900,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             return $refuse('That zone file is too long. It can have up to 51,200 characters.');
         }
         $this->typed['import'] = ['bind' => $text];
+        if ($this->input($this->post, 'replace_ok') !== '1') {
+            return $refuse('Tick the box to confirm that the file has every record you want to keep. Nothing was imported.');
+        }
 
         $resp = $this->api->post("/api/v1/zones/{$zoneId}/import", ['zone_file' => $text]);
         if (!$resp['ok']) {
@@ -2668,9 +2945,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $this->typed['record-new'] = $typed;
         try {
             $resp = $this->api->post("/api/v1/zones/{$zoneId}/records", self::recordPayload($typed));
-            $resp['ok'] ? $this->recordChanged($resp, 'The record was added.') : $this->flash('error', $this->apiError($resp));
+            $resp['ok'] ? $this->recordChanged($resp, 'The record was added.') : $this->refuseRecord('new', $this->apiError($resp), self::refusedField($resp));
         } catch (\InvalidArgumentException $e) {
-            $this->flash('error', $e->getMessage());
+            $this->refuseRecord('new', $e->getMessage(), self::RECORD_FIELDS[$e->getCode() - 1] ?? '');
         }
         return $this->renderRecords();
     }
@@ -2690,9 +2967,9 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
                 throw new \InvalidArgumentException(self::MSG_LOCKED);
             }
             $resp = $this->api->patch("/api/v1/zones/{$zoneId}/records/{$id}", self::recordPayload($typed, (string) ($rec['type'] ?? '')));
-            $resp['ok'] ? $this->recordChanged($resp, 'The record was saved.') : $this->flash('error', $this->apiError($resp));
+            $resp['ok'] ? $this->recordChanged($resp, 'The record was saved.') : $this->refuseRecord((string) $id, $this->apiError($resp), self::refusedField($resp));
         } catch (\InvalidArgumentException $e) {
-            $this->flash('error', $e->getMessage());
+            $this->refuseRecord((string) $id, $e->getMessage(), self::RECORD_FIELDS[$e->getCode() - 1] ?? '');
         }
         return $this->renderRecords();
     }
@@ -2823,6 +3100,24 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         'NAPTR' => '100 10 "u" "E2U+sip" "!^.*$!sip:info@example.com!" .',
     ];
 
+    /** RECORD-HELP-01 (2.7.1): what each type is for. */
+    const RECORD_USES = [
+        'A'     => 'website address (IPv4)',
+        'AAAA'  => 'website address (IPv6)',
+        'CNAME' => 'points to another name',
+        'MX'    => 'mail server',
+        'TXT'   => 'verification, email security',
+        'NS'    => 'nameserver of a subdomain',
+        'SRV'   => 'where a service runs',
+        'CAA'   => 'who may issue certificates',
+        'PTR'   => 'name of an IP address',
+        'TLSA'  => 'certificate check',
+        'SSHFP' => 'SSH key check',
+        'HTTPS' => 'HTTPS settings',
+        'NAPTR' => 'phone and SIP rules',
+    ];
+    const COMMON_TYPES = ['A', 'AAAA', 'CNAME', 'MX', 'TXT'];
+
     /** The types with a separate priority. */
     const PRIORITY_TYPES = ['MX', 'SRV'];
 
@@ -2871,22 +3166,22 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         // PATCH keeps what is not sent.
         $keep = $storedType !== null && !isset(self::RECORD_TYPES[strtoupper($storedType)]);
         if (!$keep && !isset(self::RECORD_TYPES[$type])) {
-            throw new \InvalidArgumentException('Choose a record type from the list.');
+            throw self::wrong('type', 'Choose a record type from the list.');
         }
 
         $name = $text('name') !== '' ? $text('name') : '@';
         if (strlen($name) > 253 || preg_match('/[\x00-\x20\x7F]/', $name)) {
-            throw new \InvalidArgumentException('That name is too long or has characters a name cannot have.');
+            throw self::wrong('name', 'That name is too long or has characters a name cannot have.');
         }
         $content = $text('content');
         if ($content === '') {
-            throw new \InvalidArgumentException('Enter a value.');
+            throw self::wrong('content', 'Enter a value.');
         }
         if (strlen($content) > 4096 || preg_match('/[\x00-\x1F\x7F]/', $content)) {
-            throw new \InvalidArgumentException('That value is too long, or has line breaks in it.');
+            throw self::wrong('content', 'That value is too long, or has line breaks in it.');
         }
         if (!$keep && ($problem = self::valueProblem($type, $content)) !== null) {
-            throw new \InvalidArgumentException($problem);
+            throw self::wrong('content', $problem);
         }
 
         $ttl     = $text('ttl') !== '' ? (int) $text('ttl') : self::TTL_DEFAULT;
@@ -2895,7 +3190,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
             unset($payload['type']);
         } elseif (in_array($type, self::PRIORITY_TYPES, true)) {
             if (!ctype_digit($text('priority')) || (int) $text('priority') > 65535) {
-                throw new \InvalidArgumentException("{$type} records need a priority: a number from 0 to 65535, for example 10.");
+                throw self::wrong('priority', "{$type} records need a priority: a number from 0 to 65535, for example 10.");
             }
             $payload['priority'] = (int) $text('priority');
         } elseif ($storedType !== null) {
@@ -3358,7 +3653,8 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
     /** WELCOME-01: | starts a new line; see welcomeEmail() for the words in braces. */
     const WELCOME_SUBJECT = 'Your {service} is ready';
     const WELCOME_TEXT = "Hello {firstname},\n\nYour {service} is ready.\n\nTo manage your DNS, sign in to our client area and open this service.\n\n"
-        . "Point your domains to these nameservers:\n{nameservers}\n\nThank you.";
+        . self::WELCOME_NAMESERVERS . "Thank you.";
+    const WELCOME_NAMESERVERS = "To connect a domain, first add the records its website and email need. Then replace its nameservers, at the company where you registered it, with these:\n{nameservers}\n\n";
 
     /**
      * WELCOME-01 (2.6.0): subject and text, from the product or the standard ones. There is no
@@ -3382,7 +3678,7 @@ class paneldns extends HostingModule implements PanelDnsEventsHb
         $subject = $this->option('option16') !== '' ? $custom($this->option('option16')) : self::WELCOME_SUBJECT;
         $text    = $this->option('option17') !== '' ? str_replace('|', "\n", $custom($this->option('option17'))) : self::WELCOME_TEXT;
         if ($values['{nameservers}'] === '') {
-            $text = str_replace("Point your domains to these nameservers:\n{nameservers}\n\n", '', $text);
+            $text = str_replace(self::WELCOME_NAMESERVERS, '', $text);
         }
         return ['subject' => $line(strtr($subject, $values)), 'text' => str_replace('Hello ,', 'Hello,', strtr($text, $values))];
     }

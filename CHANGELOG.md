@@ -1,5 +1,33 @@
 # Changelog
 
+## v2.7.1 — 2026-12-25
+
+Makes the screens easier and safer to use. **Nobody has run this version inside a real HostBill
+yet**: README.md has a list to go through on a test copy. No setting or saved field changed.
+
+### Customers
+
+- **Records and domains on a phone (PHONE-01).** Each record is a block of its own, with its buttons
+  in view. Buttons are larger, and one that is on every row says which row it is for.
+- **Adding a record (RECORD-HELP-01).** Each type says what it is for, the usual ones come first and
+  the form shows an example. The priority shows only for MX and SRV, and the TTL is folded away.
+- **A refused record (FORM-ERROR-01)** says why in its own form, with the cursor in that field.
+- **An import needs a tick (IMPORT-CONFIRM-01)** that the file has every record to keep. The page
+  says first that an import replaces the domain's records, and how to save a copy.
+- **Nameservers come with steps (NS-STEPS-01):** first the records, then the change at the registrar.
+  The standard welcome email says so too. A welcome text of your own stays as it is.
+- **A full plan says so (PLAN-FULL-01)** instead of offering Add a domain.
+- Deleting a record asks with its type, name and value. Switching DNSSEC on says first that the
+  registrar needs a DS record afterwards. The reason a domain is paused is on the page, not in a tip.
+
+### Staff
+
+- **Accounts are deleted only after you saw them (GRACE-LIST-01).** On the actions page, **Show
+  Expired Accounts** replaces Process Grace Expiry. It lists the accounts; a second button deletes
+  just those. The daily task works as before.
+- The actions page says which actions are for one service and which for the whole server.
+- The panel shows the status of a domain that is not active.
+
 ## v2.7.0 — 2026-12-25
 
 Connects the parts that 2.6.0 had built but not connected. Each uses a name or format from a

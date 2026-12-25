@@ -417,7 +417,7 @@ check('a broken connection shows no details', $m->customerPage([], []) === '<div
 // Every change, for a domain of another account and without a valid token.
 $every = [
     'do-zone-delete'   => ['zone_id' => 'Z'],
-    'do-zone-import'   => ['zone_id' => 'Z', 'bind' => 'www IN A 203.0.113.1'],
+    'do-zone-import'   => ['zone_id' => 'Z', 'bind' => 'www IN A 203.0.113.1', 'replace_ok' => '1'],
     'do-record-create' => ['zone_id' => 'Z', 'name' => 'a', 'type' => 'A', 'content' => '203.0.113.1'],
     'do-record-update' => ['zone_id' => 'Z', 'record_id' => 'R', 'name' => 'a', 'type' => 'A', 'content' => '203.0.113.1'],
     'do-record-delete' => ['zone_id' => 'Z', 'record_id' => 'R'],
@@ -533,7 +533,12 @@ check('a failed export shows no details', !has($m->customerPage(['pdns' => 'zone
 $page = submit($m, ['pdns_action' => 'do-zone-import', 'zone_id' => '1', 'bind' => str_repeat('x', 51201)]);
 check('a zone file that is too long is not sent', has($page, 'too long') && $w->changes() === []);
 $w->set['POST /api/v1/zones/1/import'] = [422, ['ok' => false, 'error' => 'The zone file contains no records.']];
-check('a refused import keeps the text', has(submit($m, ['pdns_action' => 'do-zone-import', 'zone_id' => '1', 'bind' => '; my text']), '; my text</textarea>', 'no records to import'));
+check('a refused import keeps the text', has(submit($m, ['pdns_action' => 'do-zone-import', 'zone_id' => '1', 'bind' => '; my text', 'replace_ok' => '1']), '; my text</textarea>', 'no records to import'));
+[$m, $w] = service();
+$page = submit($m, ['pdns_action' => 'do-zone-import', 'zone_id' => '1', 'bind' => '; my text']);
+check('an import needs the tick, on the server too, and keeps the text', $w->changes() === [] && has($page, 'Nothing was imported', '; my text</textarea>') && preg_match('/name="replace_ok"[^>]*checked/', $page) === 0);
+$page = $m->customerPage(['pdns' => 'zone-import'], []);
+check('the import page warns before the text box, and says how to save a copy', strpos($page, 'replaces the records') < strpos($page, '<textarea') && has($page, 'choose Export', 'name="replace_ok" value="1" required'));
 [$m, $w] = service();
 $w->set['DELETE /api/v1/zones/1'] = [200, ['ok' => true, 'data' => null, 'warning' => 'pdns01.internal refused']];
 check('a delete with a warning says so in plain words', has($page = submit($m, ['pdns_action' => 'do-zone-delete', 'zone_id' => '1']), 'up to a day') && !has($page, 'pdns01'));
@@ -552,6 +557,93 @@ check('60 requests a minute work and the 61st waits', !has($page, 'a lot of requ
 [$m] = service();
 $_SESSION['paneldns_flash_8'] = ['kind' => 'success', 'text' => 'for service 8'];
 check('a message for one service does not show on another', !has($m->customerPage([], []), 'for service 8'));
+
+// ── What the screens say (2.7.1) ─────────────────────────────────────────────
+
+/** The part of a page from one text to the next. */
+$part = static fn (string $page, string $from, string $to): string => (string) strstr((string) strstr($page, $from), $to, true);
+
+[$m, $w] = service();
+$records = $m->customerPage(['pdns' => 'records', 'zone' => '1'], []);
+$zones   = $m->customerPage(['pdns' => 'zones'], []);
+check('all pages are inside .pdns, and every style only applies there', str_starts_with($records, '<div class="pdns"><style>') && (function (string $css): bool {
+    preg_match_all('/(?:^|[{}])\s*([^{}@]+)\{/', $css, $m);
+    foreach (explode(',', implode(',', preg_replace('/\([^)]*\)/', '', $m[1]))) as $selector) {
+        if (!str_starts_with(trim($selector), '.pdns ')) return false;
+    }
+    return count($m[1]) > 20;
+})($part($records, '.pdns .', '</style>')));
+check('a template engine leaves the page alone: a space follows every {', preg_match('/\{(?!\s)/', $records . $zones . $m->customerPage([], [])) === 0);
+check('on a phone every value has its label, and an empty priority is left out', has($part($records, '<tbody>', '</tr>'), 'data-label="Name"', 'data-label="Type"', 'data-label="Value"', 'data-label="TTL (seconds)"', 'data-label="Priority" class="pdns-none"')
+    && has($records, 'data-label="Priority">10<') && has($records, '<div class="pdns-scroll"><table') && has($zones, '<div class="pdns-scroll"><table'));
+check('Delete asks with the record in the question', has($records, 'Delete the A record of www.mine.example?') && has($records, '203.0.113.10\n\nThis cannot be undone') && has($records, 'Delete the MX record of mine.example?'));
+check('repeated buttons say what they are for', has($records, 'aria-label="Edit A record of www.mine.example"', 'aria-label="Delete MX record of mine.example"') && has($zones, 'aria-label="Manage mine.example"', 'aria-label="Export mine.example"', 'aria-label="Delete mine.example"'));
+$w->records[1][11]['content'] = '\');alert(1);//"><b>' . str_repeat('x', 200);
+$page = $m->customerPage(['pdns' => 'records', 'zone' => '1'], []);
+check('a value cannot break out of that question, and a long one is cut', !has($page, "');alert", '"><b>') && has($page, 'xx…'));
+
+$form = $part($records, 'id="pdns-record-new"', '</form>');
+preg_match_all('/<option value="(\w+)"/', $form, $m1);
+check('the form offers every type, the usual ones first, each with its use', $m1[1] === array_merge(paneldns::COMMON_TYPES, array_values(array_diff(array_keys(paneldns::RECORD_TYPES), paneldns::COMMON_TYPES)))
+    && array_keys(paneldns::RECORD_USES) === array_keys(paneldns::RECORD_TYPES) && has($form, '>MX: mail server<', 'Example for A: 203.0.113.10'));
+check('the TTL is folded away, and open when it is not the usual one', has($form, '<details style="margin-bottom:12px;"><summary>') && has((function () {
+    [$m, $w] = service();
+    $w->records[1][11]['ttl'] = 60;
+    return $m->customerPage(['pdns' => 'records', 'zone' => '1', 'edit' => '11'], []);
+})(), '<details style="margin-bottom:12px;" open>'));
+
+foreach (['priority' => ['MX', 'mail.example.com', 'need a priority'], 'content' => ['A', 'x', 'IPv4 address']] as $field => [$type, $value, $why]) {
+    [$m, $w] = service();
+    $page = submit($m, ['pdns_action' => 'do-record-create', 'zone_id' => '1', 'name' => 'mail', 'type' => $type, 'content' => $value]);
+    $form = $part($page, 'id="pdns-record-new"', '</form>');
+    check("a refused record says why in its form, at the field: {$field}", substr_count($page, $why) === 1 && has($form, $why, 'role="alert" id="pdns-error-new"')
+        && preg_match('/<input name="' . $field . '"[^>]*aria-invalid="true" autofocus aria-describedby="pdns-error-new/', $form) === 1 && substr_count($page, 'autofocus') === 1
+        && has($page, 'Nothing was saved yet') && has($form, 'value="' . $value . '"') && $w->changes() === []);
+}
+[$m, $w] = service();
+$w->set['PATCH /api/v1/zones/1/records/11'] = [422, ['ok' => false, 'error' => "'x' is not right.", 'errors' => ['content' => ["'x' is not right."]]]];
+$page = submit($m, ['pdns_action' => 'do-record-update', 'zone_id' => '1', 'record_id' => '11', 'name' => 'www', 'type' => 'A', 'content' => '203.0.113.7']);
+check('and so does a record PanelDNS refuses, in the form of that record', has($part($page, 'id="pdns-record-11"', '</form>'), 'is not right', 'aria-invalid="true"', '203.0.113.7') && !has($part($page, 'id="pdns-record-new"', '</form>'), 'pdns-error', 'autofocus'));
+[$m, $w] = service();
+$w->set['GET /api/v1/zones/1/records'] = [503, ['ok' => false, 'error' => 'x']];
+$page = submit($m, ['pdns_action' => 'do-record-create', 'zone_id' => '1', 'name' => 'a', 'type' => 'A', 'content' => 'x']);
+check('the reason is not lost when the form cannot be shown', has($page, 'IPv4 address') && !has($page, 'The form below'));
+
+$overview = service()[0]->customerPage([], []);
+check('the nameservers come with what to do first', strpos($overview, 'First add the records') < strpos($overview, 'ns1.org.example') && has($overview, '<details class="pdns-ns" open') && has($records, '<details class="pdns-ns" style', '<li><code>ns1.zone.example</code></li>'));
+check('so does the welcome email, and not without nameservers', has(service()[0]->welcomeEmail()['text'], 'first add the records') && (function () {
+    [$m, $w] = service();
+    $w->set['GET /api/v1/org/nameservers'] = [200, ['ok' => true, 'data' => ['effective' => []]]];
+    return !has($m->welcomeEmail()['text'], 'nameservers') && !has($m->welcomeEmail()['text'], '{');
+})());
+
+/** A customer with this many domains, of five. */
+$with = static function (int $count): array {
+    [$m, $w] = service(['options' => ['option14' => '1']]);
+    $zone = $w->zones[1];
+    $w->zones = [];
+    for ($i = 1; $i <= $count; $i++) $w->zones[$i] = ['id' => $i, 'name' => "d{$i}.example"] + $zone;
+    return [$m, $w];
+};
+$add = 'pdns=zone-create';
+[$m, $w] = $with(5);
+check('a full plan says so and offers no Add', has($page = $m->customerPage(['pdns' => 'zones'], []), 'using all 5 domains') && !has($page, $add) && has($m->customerPage([], []), 'using all 5 domains')
+    && has($page = $m->customerPage(['pdns' => 'zone-create'], []), 'using all 5 domains') && !has($page, '<form'));
+check('after a delete there is room again', has($page = submit($m, ['pdns_action' => 'do-zone-delete', 'zone_id' => '1']), $add, 'was deleted') && !has($page, 'using all') && has($m->customerPage(['pdns' => 'zone-create'], []), '<form'));
+[$m, $w] = $with(4);
+check('one below the limit is not full', has($page = $m->customerPage(['pdns' => 'zones'], []), $add) && !has($page, 'using all'));
+[$m, $w] = $with(5);
+$w->set['GET /api/v1/sub-clients/42/summary'] = [200, ['ok' => true, 'data' => ['sub_client' => ['status' => 'active'], 'limits' => ['zones' => 0], 'usage' => ['zones' => 5]]]];
+check('a limit of 0 is no limit', has($page = $m->customerPage(['pdns' => 'zones'], []), $add) && !has($page, 'using all'));
+[$m, $w] = $with(0);
+check('without a domain there is nothing to import into', has($page = $m->customerPage(['pdns' => 'zones'], []), $add, 'Add one to start') && !has($page, 'pdns=zone-import'));
+
+check('switching DNSSEC on says what comes next, before the button', strpos($records, 'Give that to the company') !== false && strpos($records, 'Give that to the company') < strpos($records, 'Switch DNSSEC on'));
+[$m, $w] = service();
+$w->zones[1]['status'] = 'suspended';
+$page = $m->customerPage(['pdns' => 'zones'], []);
+check('a paused domain says why on the page, and has View', has($page, '>Paused<div', 'Contact support to find out why.', '>View</a>') && !has($page, '>Manage</a>', 'title='));
+check('staff see which domain is paused', has($m->adminDetails()['Domain names'], 'mine.example (suspended)'));
 
 // ── Welcome email ────────────────────────────────────────────────────────────
 
